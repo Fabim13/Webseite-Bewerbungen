@@ -1,0 +1,2286 @@
+<?php
+/*
+Plugin Name: Minecraft Bewerbungen
+Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
+Version: 3.2.1
+Author: Serverteam
+Requires at least: 5.8
+Requires PHP: 7.2
+*/
+
+if (!defined('ABSPATH')) {
+    exit;
+}
+
+class MC_Bewerbungen_Safe_Plugin {
+    private $table_name;
+    private $option_name = 'mc_bewerbungen_safe_settings';
+
+    public function __construct() {
+        global $wpdb;
+        $this->table_name = $wpdb->prefix . 'minecraft_applications';
+
+        register_activation_hook(__FILE__, array($this, 'activate'));
+
+        add_shortcode('minecraft_bewerbung', array($this, 'render_form'));
+
+        add_action('admin_menu', array($this, 'add_admin_menu'));
+
+        add_action('admin_post_nopriv_mc_bewerbung_submit', array($this, 'handle_form_submit'));
+        add_action('admin_post_mc_bewerbung_submit', array($this, 'handle_form_submit'));
+
+        add_action('admin_post_mc_bewerbung_status', array($this, 'handle_status_action'));
+        add_action('admin_post_mc_bewerbung_delete', array($this, 'handle_delete_action'));
+        add_action('admin_post_mc_bewerbung_remove', array($this, 'handle_whitelist_remove_action'));
+        add_action('admin_post_mc_bewerbung_note', array($this, 'handle_note_save'));
+        add_action('admin_post_mc_bewerbung_edit_name', array($this, 'handle_name_edit'));
+        add_action('admin_post_mc_bewerbung_settings', array($this, 'handle_settings_save'));
+    }
+
+    public function activate() {
+        global $wpdb;
+
+        $charset_collate = $wpdb->get_charset_collate();
+
+        $sql = "CREATE TABLE {$this->table_name} (
+            id mediumint(9) NOT NULL AUTO_INCREMENT,
+            minecraft_name varchar(32) NOT NULL,
+            real_name varchar(190) DEFAULT '',
+            discord_name varchar(100) DEFAULT '',
+            edition varchar(20) NOT NULL,
+            age varchar(10) NOT NULL,
+            email varchar(190) NOT NULL,
+            reason text NOT NULL,
+            rules_accepted tinyint(1) DEFAULT 0,
+            status varchar(20) DEFAULT 'pending',
+            webhook_result text DEFAULT '',
+            webhook_success varchar(1) DEFAULT '',
+            admin_note text DEFAULT '',
+            decided_by varchar(100) DEFAULT '',
+            decided_at datetime DEFAULT NULL,
+            note_author varchar(100) DEFAULT '',
+            note_updated_at datetime DEFAULT NULL,
+            created_at datetime DEFAULT CURRENT_TIMESTAMP NOT NULL,
+            PRIMARY KEY  (id)
+        ) $charset_collate;";
+
+        require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+        dbDelta($sql);
+    }
+
+    private function table_exists() {
+        global $wpdb;
+        $found = $wpdb->get_var($wpdb->prepare("SHOW TABLES LIKE %s", $this->table_name));
+
+        if ($found !== $this->table_name) {
+            return false;
+        }
+
+        // Sichere interne Prüfung: Falls eine ältere Tabelle existiert, wird nur die neue Webhook-Spalte ergänzt.
+        // Diese Methode wird nicht als WordPress-Hook registriert.
+        $columns = $wpdb->get_col("DESC {$this->table_name}", 0);
+        if (is_array($columns) && !in_array('webhook_result', $columns, true)) {
+            $wpdb->query("ALTER TABLE {$this->table_name} ADD webhook_result text DEFAULT ''");
+        }
+
+        if (is_array($columns) && !in_array('real_name', $columns, true)) {
+            $wpdb->query("ALTER TABLE {$this->table_name} ADD real_name varchar(190) DEFAULT ''");
+        }
+
+        if (is_array($columns) && !in_array('webhook_success', $columns, true)) {
+            $wpdb->query("ALTER TABLE {$this->table_name} ADD webhook_success varchar(1) DEFAULT ''");
+        }
+
+        if (is_array($columns) && !in_array('discord_name', $columns, true)) {
+            $wpdb->query("ALTER TABLE {$this->table_name} ADD discord_name varchar(100) DEFAULT ''");
+        }
+
+        if (is_array($columns) && !in_array('admin_note', $columns, true)) {
+            $wpdb->query("ALTER TABLE {$this->table_name} ADD admin_note text DEFAULT ''");
+        }
+
+        if (is_array($columns) && !in_array('decided_by', $columns, true)) {
+            $wpdb->query("ALTER TABLE {$this->table_name} ADD decided_by varchar(100) NOT NULL DEFAULT ''");
+        }
+
+        if (is_array($columns) && !in_array('decided_at', $columns, true)) {
+            $wpdb->query("ALTER TABLE {$this->table_name} ADD decided_at datetime DEFAULT NULL");
+        }
+
+        if (is_array($columns) && !in_array('note_author', $columns, true)) {
+            $wpdb->query("ALTER TABLE {$this->table_name} ADD note_author varchar(100) NOT NULL DEFAULT ''");
+        }
+
+        if (is_array($columns) && !in_array('note_updated_at', $columns, true)) {
+            $wpdb->query("ALTER TABLE {$this->table_name} ADD note_updated_at datetime DEFAULT NULL");
+        }
+
+        return true;
+    }
+
+    private function get_settings() {
+        $defaults = array(
+            'email_field_enabled' => '1',
+            'email_required' => '0',
+            'real_name_required' => '1',
+            'prevent_duplicate_pending' => '1',
+            'reason_min_length' => '5',
+            'webhook_success_text' => '',
+            'webhook_failed_text' => '',
+            'webhook_warning_text' => '',
+            'accepted_subject' => 'Deine Bewerbung wurde angenommen',
+            'accepted_message' => "Hallo {minecraft_name},\n\nvielen Dank für deine Bewerbung. Du wurdest angenommen.\n\nViel Spaß auf dem Server!\n\nDein Serverteam",
+            'rejected_subject' => 'Deine Bewerbung wurde abgelehnt',
+            'rejected_message' => "Hallo {minecraft_name},\n\nvielen Dank für deine Bewerbung. Leider wurde deine Bewerbung abgelehnt.\n\nViele Grüße\nDein Serverteam",
+        );
+
+        $settings = get_option($this->option_name, array());
+        return wp_parse_args($settings, $defaults);
+    }
+
+    private function status_label($status) {
+        if ($status === 'accepted') {
+            return 'Angenommen';
+        }
+
+        if ($status === 'rejected') {
+            return 'Abgelehnt';
+        }
+
+        if ($status === 'removed') {
+            return 'Von Whitelist entfernt';
+        }
+
+        return 'Ausstehend';
+    }
+
+    private function edition_label($edition) {
+        return $edition === 'bedrock' ? 'Bedrock' : 'Java';
+    }
+
+    private function webhook_command($application, $action = 'add') {
+        $verb = $application->edition === 'bedrock' ? 'fwhitelist' : 'whitelist';
+        return $verb . ' ' . $action . ' ' . $application->minecraft_name;
+    }
+
+    private function render_webhook_status_cell($row) {
+        $webhook_attempted = in_array($row->status, array('accepted', 'removed'), true);
+        $display_action = $row->status === 'removed' ? 'remove' : 'add';
+        $command = $this->webhook_command($row, $display_action);
+        $success = isset($row->webhook_success) ? $row->webhook_success : '';
+
+        $html = '<div style="font-size:12px;color:#646970;margin-bottom:5px;">Befehl: <code>' . esc_html($command) . '</code></div>';
+
+        if (!$webhook_attempted) {
+            $html .= '<span style="color:#8c8f94;font-size:12px;">Wird erst bei „Annehmen" gesendet</span>';
+            return $html;
+        }
+
+        $badge_style = 'display:inline-block;padding:3px 10px;border-radius:12px;font-weight:700;font-size:12px;white-space:nowrap;';
+
+        if ($success === '1') {
+            $badge = '<span style="' . $badge_style . 'background:#dff5e3;border:1px solid #46b450;color:#0d4f1a;">✅ Erfolgreich</span>';
+        } elseif ($success === '0') {
+            $badge = '<span style="' . $badge_style . 'background:#f8d7da;border:1px solid #dc3232;color:#842029;">❌ Fehlgeschlagen</span>';
+        } elseif ($success === 'w') {
+            $badge = '<span style="' . $badge_style . 'background:#fcf0cf;border:1px solid #dba617;color:#7a5b00;">⚠️ Prüfen</span>';
+        } else {
+            $badge = '<span style="' . $badge_style . 'background:#f0f0f1;border:1px solid #c3c4c7;color:#50575e;">– Kein Webhook</span>';
+        }
+
+        $html .= $badge;
+
+        $raw_result = isset($row->webhook_result) ? $row->webhook_result : '';
+        $settings = $this->get_settings();
+
+        $override = '';
+        if ($success === '1' && $settings['webhook_success_text'] !== '') {
+            $override = $settings['webhook_success_text'];
+        } elseif ($success === '0' && $settings['webhook_failed_text'] !== '') {
+            $override = $settings['webhook_failed_text'];
+        } elseif ($success === 'w' && $settings['webhook_warning_text'] !== '') {
+            $override = $settings['webhook_warning_text'];
+        }
+
+        $display_text = $override !== '' ? $override : $raw_result;
+
+        if ($display_text !== '') {
+            // Bei eigenem Text bleibt die Original-Serverantwort als Tooltip beim Drüberhovern erhalten.
+            $tooltip = $raw_result !== '' ? $raw_result : $display_text;
+            $html .= '<div style="margin-top:5px;font-size:12px;color:#50575e;max-width:320px;white-space:normal;word-break:break-word;" title="' . esc_attr($tooltip) . '">' . esc_html($display_text) . '</div>';
+        }
+
+        return $html;
+    }
+
+    /**
+     * Zeigt eine einzelne Bewerbung als eigene, mobil-freundliche Seite mit allen Infos
+     * (statt der breiten Tabelle, die auf dem Handy schlecht lesbar ist).
+     */
+    private function render_detail_page($row) {
+        $current_url = admin_url('admin.php?page=minecraft-bewerbungen&view=' . $row->id);
+        $list_url = admin_url('admin.php?page=minecraft-bewerbungen');
+        ?>
+        <div class="wrap">
+            <p style="margin-bottom:16px;"><a href="<?php echo esc_url($list_url); ?>">&larr; Zurück zur Übersicht</a></p>
+
+            <?php if (isset($_GET['note_saved'])) : ?>
+                <div class="notice notice-success is-dismissible"><p>Notiz gespeichert.</p></div>
+            <?php endif; ?>
+            <?php if (isset($_GET['name_saved'])) : ?>
+                <div class="notice notice-success is-dismissible"><p>Ingame-Name gespeichert.</p></div>
+            <?php endif; ?>
+            <?php if (isset($_GET['name_error'])) : ?>
+                <div class="notice notice-error is-dismissible"><p>Ungültiger Ingame-Name (<?php echo esc_html($this->edition_label($row->edition)); ?>, erlaubte Zeichen/Länge beachten). Bitte erneut versuchen.</p></div>
+            <?php endif; ?>
+
+            <div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;">
+                <h1 id="mc-name-display" style="margin-bottom:2px;text-transform:none;"><?php echo esc_html($row->minecraft_name); ?></h1>
+                <button type="button" class="button button-small" onclick="document.getElementById('mc-name-display').style.display='none';this.style.display='none';document.getElementById('mc-name-edit-form').style.display='inline-flex';document.getElementById('mc-name-edit-input').focus();">✏️ Namen korrigieren</button>
+            </div>
+            <form id="mc-name-edit-form" method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" style="display:none;align-items:center;gap:8px;margin-bottom:6px;">
+                <?php wp_nonce_field('mc_edit_name_' . $row->id, 'mc_name_nonce'); ?>
+                <input type="hidden" name="action" value="mc_bewerbung_edit_name">
+                <input type="hidden" name="application_id" value="<?php echo esc_attr($row->id); ?>">
+                <input type="hidden" name="return_to" value="<?php echo esc_attr($current_url); ?>">
+                <input id="mc-name-edit-input" type="text" name="minecraft_name" value="<?php echo esc_attr($row->minecraft_name); ?>" style="font-size:16px;padding:4px 8px;" required>
+                <button type="submit" class="button button-primary button-small">Speichern</button>
+                <button type="button" class="button button-small" onclick="document.getElementById('mc-name-edit-form').style.display='none';document.getElementById('mc-name-display').style.display='inline';document.querySelector('#mc-name-display').nextElementSibling.style.display='inline-block';">Abbrechen</button>
+            </form>
+            <p style="margin-top:0;color:#646970;">
+                Bewerbung #<?php echo esc_html($row->id); ?> · <?php echo esc_html($this->edition_label($row->edition)); ?> ·
+                <strong><?php echo esc_html($this->status_label($row->status)); ?></strong>
+            </p>
+
+            <div style="max-width:640px;background:#fff;border:1px solid #c3c4c7;border-radius:6px;padding:20px;margin-bottom:20px;">
+                <table style="width:100%;border-collapse:collapse;">
+                    <tbody>
+                        <tr>
+                            <th style="text-align:left;padding:10px 10px 10px 0;width:150px;vertical-align:top;border-bottom:1px solid #f0f0f1;">Minecraft-Name</th>
+                            <td style="padding:10px 0;border-bottom:1px solid #f0f0f1;"><?php echo esc_html($row->minecraft_name); ?></td>
+                        </tr>
+                        <tr>
+                            <th style="text-align:left;padding:10px 10px 10px 0;vertical-align:top;border-bottom:1px solid #f0f0f1;">Echter Name</th>
+                            <td style="padding:10px 0;border-bottom:1px solid #f0f0f1;"><?php echo esc_html(isset($row->real_name) && $row->real_name !== '' ? $row->real_name : '-'); ?></td>
+                        </tr>
+                        <tr>
+                            <th style="text-align:left;padding:10px 10px 10px 0;vertical-align:top;border-bottom:1px solid #f0f0f1;">Discord-Name</th>
+                            <td style="padding:10px 0;border-bottom:1px solid #f0f0f1;"><?php echo esc_html(isset($row->discord_name) && $row->discord_name !== '' ? $row->discord_name : '-'); ?></td>
+                        </tr>
+                        <tr>
+                            <th style="text-align:left;padding:10px 10px 10px 0;vertical-align:top;border-bottom:1px solid #f0f0f1;">Edition</th>
+                            <td style="padding:10px 0;border-bottom:1px solid #f0f0f1;"><?php echo esc_html($this->edition_label($row->edition)); ?></td>
+                        </tr>
+                        <tr>
+                            <th style="text-align:left;padding:10px 10px 10px 0;vertical-align:top;border-bottom:1px solid #f0f0f1;">Alter</th>
+                            <td style="padding:10px 0;border-bottom:1px solid #f0f0f1;"><?php echo esc_html($row->age); ?></td>
+                        </tr>
+                        <tr>
+                            <th style="text-align:left;padding:10px 10px 10px 0;vertical-align:top;border-bottom:1px solid #f0f0f1;">E-Mail</th>
+                            <td style="padding:10px 0;border-bottom:1px solid #f0f0f1;"><?php echo esc_html($row->email !== '' ? $row->email : '-'); ?></td>
+                        </tr>
+                        <tr>
+                            <th style="text-align:left;padding:10px 10px 10px 0;vertical-align:top;border-bottom:1px solid #f0f0f1;">Bewerbungsdatum</th>
+                            <td style="padding:10px 0;border-bottom:1px solid #f0f0f1;"><?php echo esc_html($row->created_at); ?></td>
+                        </tr>
+                        <tr>
+                            <th style="text-align:left;padding:10px 10px 10px 0;vertical-align:top;border-bottom:1px solid #f0f0f1;">Status</th>
+                            <td style="padding:10px 0;border-bottom:1px solid #f0f0f1;"><strong><?php echo esc_html($this->status_label($row->status)); ?></strong></td>
+                        </tr>
+                        <?php if (!empty($row->decided_by)) : ?>
+                        <tr>
+                            <th style="text-align:left;padding:10px 10px 10px 0;vertical-align:top;border-bottom:1px solid #f0f0f1;">Entschieden von</th>
+                            <td style="padding:10px 0;border-bottom:1px solid #f0f0f1;"><?php echo esc_html($row->decided_by); ?><?php echo !empty($row->decided_at) ? ' am ' . esc_html($row->decided_at) : ''; ?></td>
+                        </tr>
+                        <?php endif; ?>
+                        <tr>
+                            <th style="text-align:left;padding:10px 10px 10px 0;vertical-align:top;">Whitelist/Webhook</th>
+                            <td style="padding:10px 0;"><?php echo $this->render_webhook_status_cell($row); ?></td>
+                        </tr>
+                    </tbody>
+                </table>
+
+                <h3 style="margin-bottom:8px;">Begründung</h3>
+                <p style="white-space:pre-wrap;background:#f6f7f7;padding:14px;border-radius:4px;margin:0;"><?php echo nl2br(esc_html($row->reason)); ?></p>
+            </div>
+
+            <div style="max-width:640px;">
+                <?php if ($row->status === 'pending') : ?>
+                    <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" style="margin-bottom:12px;">
+                        <?php wp_nonce_field('mc_status_' . $row->id, 'mc_status_nonce'); ?>
+                        <input type="hidden" name="action" value="mc_bewerbung_status">
+                        <input type="hidden" name="application_id" value="<?php echo esc_attr($row->id); ?>">
+                        <input type="hidden" name="new_status" value="accepted">
+                        <input type="hidden" name="return_to" value="<?php echo esc_url($current_url); ?>">
+                        <button class="button button-primary button-hero" type="submit" style="width:100%;">✅ Annehmen + E-Mail</button>
+                    </form>
+
+                    <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" style="margin-bottom:12px;">
+                        <?php wp_nonce_field('mc_status_' . $row->id, 'mc_status_nonce'); ?>
+                        <input type="hidden" name="action" value="mc_bewerbung_status">
+                        <input type="hidden" name="application_id" value="<?php echo esc_attr($row->id); ?>">
+                        <input type="hidden" name="new_status" value="rejected">
+                        <input type="hidden" name="return_to" value="<?php echo esc_url($current_url); ?>">
+                        <button class="button button-hero" type="submit" style="width:100%;">❌ Ablehnen + E-Mail</button>
+                    </form>
+                <?php elseif ($row->status === 'accepted') : ?>
+                    <p>Diese Bewerbung wurde angenommen und der Spieler zur Whitelist gesendet.</p>
+
+                    <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" style="margin-bottom:12px;" onsubmit="return confirm('Spieler wirklich von der Whitelist entfernen? Der Befehl &quot;<?php echo esc_js($this->webhook_command($row, 'remove')); ?>&quot; wird an den Root-Server gesendet.');">
+                        <?php wp_nonce_field('mc_remove_' . $row->id, 'mc_remove_nonce'); ?>
+                        <input type="hidden" name="action" value="mc_bewerbung_remove">
+                        <input type="hidden" name="application_id" value="<?php echo esc_attr($row->id); ?>">
+                        <input type="hidden" name="return_to" value="<?php echo esc_url($current_url); ?>">
+                        <button class="button button-hero" type="submit" style="width:100%;">🗑️ Von Whitelist entfernen</button>
+                    </form>
+                <?php elseif ($row->status === 'removed') : ?>
+                    <p>Dieser Spieler wurde von der Whitelist entfernt.</p>
+                <?php else : ?>
+                    <p>Diese Bewerbung wurde abgelehnt.</p>
+                <?php endif; ?>
+
+                <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" onsubmit="return confirm('Möchtest du diese Bewerbung wirklich dauerhaft löschen? Diese Aktion kann nicht rückgängig gemacht werden.');">
+                    <?php wp_nonce_field('mc_delete_' . $row->id, 'mc_delete_nonce'); ?>
+                    <input type="hidden" name="action" value="mc_bewerbung_delete">
+                    <input type="hidden" name="application_id" value="<?php echo esc_attr($row->id); ?>">
+                    <button class="button button-link-delete" type="submit" style="width:100%;">Löschen</button>
+                </form>
+            </div>
+
+            <div style="max-width:640px;background:#fff;border:1px solid #c3c4c7;border-radius:6px;padding:20px;margin-top:20px;">
+                <h3 style="margin-top:0;margin-bottom:8px;">Interne Notiz</h3>
+                <p class="description" style="margin-top:0;">Nur im Backend sichtbar – wird nie in E-Mails, Discord-Nachrichten oder an den Webhook gesendet.</p>
+                <?php if (!empty($row->note_author)) : ?>
+                    <p class="description" style="margin-top:0;">Zuletzt bearbeitet von <strong><?php echo esc_html($row->note_author); ?></strong><?php echo !empty($row->note_updated_at) ? ' am ' . esc_html($row->note_updated_at) : ''; ?>.</p>
+                <?php endif; ?>
+                <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+                    <?php wp_nonce_field('mc_note_' . $row->id, 'mc_note_nonce'); ?>
+                    <input type="hidden" name="action" value="mc_bewerbung_note">
+                    <input type="hidden" name="application_id" value="<?php echo esc_attr($row->id); ?>">
+                    <input type="hidden" name="return_to" value="<?php echo esc_url($current_url); ?>">
+                    <textarea name="admin_note" rows="4" style="width:100%;" placeholder="z. B. interne Anmerkungen, Historie, Warnungen ..."><?php echo esc_textarea(isset($row->admin_note) ? $row->admin_note : ''); ?></textarea>
+                    <p style="margin-bottom:0;"><button class="button" type="submit">Notiz speichern</button></p>
+                </form>
+            </div>
+        </div>
+        <?php
+    }
+
+    /**
+     * Prüft eine per POST übergebene Rücksprung-URL (return_to) und lässt nur URLs zu,
+     * die tatsächlich auf eine Seite dieses Plugins im WP-Backend zeigen. So kann nach
+     * "Annehmen"/"Ablehnen" wahlweise zur Detailseite oder zur Liste zurückgesprungen werden,
+     * ohne dass beliebige externe Redirect-Ziele möglich sind.
+     */
+    private function sanitize_return_url($raw, $fallback) {
+        if (empty($raw)) {
+            return $fallback;
+        }
+
+        $raw = esc_url_raw(wp_unslash($raw));
+        $admin_base = admin_url('admin.php');
+
+        if (strpos($raw, $admin_base) !== 0 || strpos($raw, 'page=minecraft-bewerbungen') === false) {
+            return $fallback;
+        }
+
+        return $raw;
+    }
+
+    private function valid_minecraft_name($name, $edition) {
+        $name = trim($name);
+
+        if ($edition === 'bedrock') {
+            return preg_match('/^[a-zA-Z0-9_\. ]{3,32}$/', $name) === 1;
+        }
+
+        return preg_match('/^[a-zA-Z0-9_]{3,16}$/', $name) === 1;
+    }
+
+    private function clean_page_url($url) {
+        return remove_query_arg(array('mc_success', 'mc_error'), $url);
+    }
+
+    private function notice_text($code) {
+        $settings = $this->get_settings();
+        $reason_min_length = $this->get_reason_min_length($settings);
+
+        $messages = array(
+            'success' => 'Vielen Dank für deine Bewerbung! Wir prüfen sie und melden uns bei dir.',
+            'table' => 'Die Datenbanktabelle fehlt. Bitte deaktiviere und aktiviere das Plugin einmal neu.',
+            'nonce' => 'Sicherheitsprüfung fehlgeschlagen. Bitte lade die Seite neu.',
+            'real_name' => 'Bitte gib deinen echten Namen an.',
+            'name' => 'Der Minecraft-Name ist ungültig.',
+            'edition' => 'Bitte wähle Java oder Bedrock aus.',
+            'age' => 'Bitte gib ein gültiges Alter an.',
+            'email' => 'Die E-Mail-Adresse ist ungültig. Lasse das Feld leer oder gib eine gültige Adresse ein.',
+            'email_required' => 'Bitte gib eine gültige E-Mail-Adresse an.',
+            'reason' => sprintf('Bitte schreibe mindestens %d Zeichen als Begründung.', $reason_min_length),
+            'rules' => 'Bitte bestätige, dass du die Regeln gelesen hast.',
+            'save' => 'Die Bewerbung konnte nicht gespeichert werden.',
+            'duplicate' => 'Es liegt bereits eine offene Bewerbung mit diesem Minecraft-Namen vor. Bitte warte, bis diese bearbeitet wurde.',
+        );
+
+        return isset($messages[$code]) ? $messages[$code] : 'Bitte prüfe deine Eingaben.';
+    }
+
+    /**
+     * Liest die eingestellte Mindestlänge für die Begründung aus den Einstellungen,
+     * mit sicherer Absicherung nach unten (mind. 1 Zeichen) und einem Fallback auf 5.
+     */
+    private function get_reason_min_length($settings = null) {
+        if ($settings === null) {
+            $settings = $this->get_settings();
+        }
+
+        $value = isset($settings['reason_min_length']) ? intval($settings['reason_min_length']) : 5;
+
+        if ($value < 1) {
+            $value = 1;
+        }
+
+        return $value;
+    }
+
+    private function styles() {
+        return '<style>
+            .mc-app-wrap,.mc-app-wrap *{box-sizing:border-box}
+            .mc-app-box{max-width:820px;margin:28px auto;padding:30px;border-radius:18px;background:linear-gradient(180deg,rgba(14,22,18,.96),rgba(7,12,9,.98));border:1px solid rgba(105,169,88,.55);box-shadow:0 18px 45px rgba(0,0,0,.35),inset 0 0 0 1px rgba(255,255,255,.04);color:#f4f7f2}
+            .mc-app-box h2{margin:0 0 8px;color:#fff;font-size:clamp(26px,4vw,38px);line-height:1.1}
+            .mc-app-intro{margin:0 0 24px;color:#d7e5d2;font-size:16px}
+            .mc-app-field{margin-bottom:18px}
+            .mc-app-field label{display:block;font-weight:800;margin-bottom:8px;color:#fff}
+            .mc-app-field input:not([type=checkbox]),.mc-app-field select,.mc-app-field textarea{display:block;width:100%;min-height:46px;border:1px solid rgba(125,189,103,.85);border-radius:12px;padding:13px 14px;font-size:16px;background:#101710!important;color:#fff!important;outline:none;-webkit-text-fill-color:#fff}
+            .mc-app-field textarea{min-height:150px;resize:vertical}
+            .mc-app-help{font-size:13px;color:#bcd2b5;margin-top:6px}
+            .mc-app-checkbox{display:flex!important;align-items:center;gap:9px;color:#fff}
+            .mc-app-checkbox input{width:18px;height:18px;min-width:18px;accent-color:#6fbd45}
+            .mc-app-button{display:inline-block;border:0;border-radius:12px;padding:13px 24px;font-size:16px;font-weight:900;cursor:pointer;background:linear-gradient(180deg,#7cc957,#4f9b33);color:#061006!important;text-transform:uppercase;letter-spacing:.4px;box-shadow:0 8px 18px rgba(0,0,0,.28)}
+            .mc-app-button:hover{background:linear-gradient(180deg,#8ee26b,#5cac39)}
+            .mc-app-notice{max-width:820px;margin:18px auto;padding:15px 17px;border-radius:12px;font-weight:800}
+            .mc-app-success{background:#dff5e3;border:1px solid #46b450;color:#0d4f1a}
+            .mc-app-error{background:#f8d7da;border:1px solid #dc3232;color:#842029}
+            @media(max-width:700px){.mc-app-box{padding:22px;margin:20px 0}.mc-app-button{width:100%}}
+        </style>';
+    }
+
+    public function render_form() {
+        $settings = $this->get_settings();
+        $email_field_enabled = $settings['email_field_enabled'] === '1';
+        $email_required = $settings['email_required'] === '1';
+        $real_name_required = $settings['real_name_required'] === '1';
+        $reason_min_length = $this->get_reason_min_length($settings);
+
+        $current_url = (is_ssl() ? 'https://' : 'http://') . $_SERVER['HTTP_HOST'] . $_SERVER['REQUEST_URI'];
+        $return_url = esc_url_raw($this->clean_page_url($current_url));
+
+        ob_start();
+
+        echo $this->styles();
+        echo '<div class="mc-app-wrap">';
+
+        if (isset($_GET['mc_success'])) {
+            echo '<div class="mc-app-notice mc-app-success">' . esc_html($this->notice_text('success')) . '</div>';
+        }
+
+        if (isset($_GET['mc_error'])) {
+            $code = sanitize_text_field(wp_unslash($_GET['mc_error']));
+            echo '<div class="mc-app-notice mc-app-error">' . esc_html($this->notice_text($code)) . '</div>';
+        }
+
+        ?>
+        <div class="mc-app-box">
+           <center> Fülle das Formular vollständig aus. Wir prüfen deine Bewerbung und melden uns per E-Mail.</center>
+  </p>
+<form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+                <?php wp_nonce_field('mc_bewerbung_submit', 'mc_nonce'); ?>
+                <input type="hidden" name="action" value="mc_bewerbung_submit">
+                <input type="hidden" name="return_url" value="<?php echo esc_attr($return_url); ?>">
+
+                <div class="mc-app-field">
+                    <label for="mc_real_name">Echter Name<?php echo $real_name_required ? ' *' : ''; ?></label>
+                    <input id="mc_real_name" name="real_name" type="text" <?php echo $real_name_required ? 'required' : ''; ?>>
+                </div>
+
+                <div class="mc-app-field">
+                    <label for="mc_minecraft_name">Minecraft-Name *</label>
+                    <input id="mc_minecraft_name" name="minecraft_name" type="text" required>
+                    
+                </div>
+
+                <div class="mc-app-field">
+                    <label for="mc_edition">Edition *</label>
+                    <select id="mc_edition" name="edition" required>
+                        <option value="">Bitte auswählen</option>
+                        <option value="java">Java Edition</option>
+                        <option value="bedrock">Bedrock Edition</option>
+                    </select>
+                </div>
+
+                <div class="mc-app-field">
+                    <label for="mc_age">Alter *</label>
+                    <input id="mc_age" name="age" type="number" min="1" max="120" required>
+                </div>
+
+                <?php if ($email_field_enabled) : ?>
+                <div class="mc-app-field">
+                    <label for="mc_email">E-Mail-Adresse<?php echo $email_required ? ' *' : ''; ?></label>
+                    <input id="mc_email" name="email" type="email" <?php echo $email_required ? 'required' : ''; ?>>
+                    <div class="mc-app-help"><?php echo $email_required
+                        ? 'Wir senden Dir eine E-Mail bei Annahme oder Ablehnung.'
+                        : 'Wenn du eine E-Mail angibst, senden wir dir die Annahme oder Ablehnung.'; ?></div>
+                </div>
+                <?php endif; ?>
+
+                <div class="mc-app-field">
+                    <label for="mc_discord_name">Discord-Name</label>
+                    <input id="mc_discord_name" name="discord_name" type="text" maxlength="100">
+                    
+                </div>
+
+                <div class="mc-app-field">
+                    <label for="mc_reason">Warum möchtest du auf den Server? *</label>
+                    <textarea id="mc_reason" name="reason" minlength="<?php echo esc_attr($reason_min_length); ?>" required></textarea>
+                    <div class="mc-app-help">Mindestens <?php echo esc_html($reason_min_length); ?> Zeichen.</div>
+                </div>
+
+                <div class="mc-app-field">
+                    <label class="mc-app-checkbox">
+                        <input name="rules_accepted" type="checkbox" value="1" required>
+                        <span>Ich habe die <a href="https://newblockorder.de/regeln" target="_blank">Regeln</a> gelesen und akzeptiere sie. *</span>
+                    </label>
+                </div>
+
+                <button class="mc-app-button" type="submit">Bewerbung absenden</button>
+            </form>
+        </div>
+        <?php
+
+        echo '</div>';
+        return ob_get_clean();
+    }
+
+    private function send_new_application_notification($application_data) {
+        $settings = $this->get_settings();
+
+        if ($settings['admin_notify_enabled'] !== '1') {
+            return false;
+        }
+
+        if (empty($settings['admin_notify_email']) || !is_email($settings['admin_notify_email'])) {
+            return false;
+        }
+
+        $replacements = array(
+            '{real_name}' => isset($application_data['real_name']) ? $application_data['real_name'] : '',
+            '{minecraft_name}' => isset($application_data['minecraft_name']) ? $application_data['minecraft_name'] : '',
+            '{discord_name}' => !empty($application_data['discord_name']) ? $application_data['discord_name'] : '-',
+            '{edition}' => isset($application_data['edition']) ? $this->edition_label($application_data['edition']) : '',
+            '{age}' => isset($application_data['age']) ? $application_data['age'] : '',
+            '{email}' => isset($application_data['email']) && $application_data['email'] !== '' ? $application_data['email'] : '-',
+            '{reason}' => isset($application_data['reason']) ? $application_data['reason'] : '',
+        );
+
+        $subject = strtr($settings['admin_notify_subject'], $replacements);
+        $message = strtr($settings['admin_notify_message'], $replacements);
+
+        $headers = array('Content-Type: text/plain; charset=UTF-8');
+
+        if (!empty($settings['from_name']) && !empty($settings['from_email']) && is_email($settings['from_email'])) {
+            $headers[] = 'From: ' . sanitize_text_field($settings['from_name']) . ' <' . sanitize_email($settings['from_email']) . '>';
+        } elseif (!empty($settings['from_name'])) {
+            $headers[] = 'From: ' . sanitize_text_field($settings['from_name']) . ' <' . get_option('admin_email') . '>';
+        }
+
+        return wp_mail($settings['admin_notify_email'], $subject, $message, $headers);
+    }
+
+    private function send_discord_notification($application_data) {
+        $settings = $this->get_settings();
+
+        if ($settings['discord_notify_enabled'] !== '1' || empty($settings['discord_webhook_url'])) {
+            return false;
+        }
+
+        $replacements = array(
+            '{real_name}' => isset($application_data['real_name']) ? $application_data['real_name'] : '',
+            '{minecraft_name}' => isset($application_data['minecraft_name']) ? $application_data['minecraft_name'] : '',
+            '{discord_name}' => !empty($application_data['discord_name']) ? $application_data['discord_name'] : '-',
+            '{edition}' => isset($application_data['edition']) ? $this->edition_label($application_data['edition']) : '',
+            '{age}' => isset($application_data['age']) ? $application_data['age'] : '',
+            '{email}' => isset($application_data['email']) && $application_data['email'] !== '' ? $application_data['email'] : '-',
+            '{reason}' => isset($application_data['reason']) ? $application_data['reason'] : '',
+        );
+
+        $content = strtr($settings['discord_message'], $replacements);
+
+        $response = wp_remote_post($settings['discord_webhook_url'], array(
+            'timeout' => 10,
+            'headers' => array('Content-Type' => 'application/json'),
+            'body' => wp_json_encode(array(
+                'content' => $content,
+                'username' => 'Minecraft Bewerbungen',
+            )),
+        ));
+
+        if (is_wp_error($response)) {
+            return false;
+        }
+
+        $code = (int) wp_remote_retrieve_response_code($response);
+        return $code >= 200 && $code < 300;
+    }
+
+    public function handle_form_submit() {
+        $return_url = isset($_POST['return_url']) ? esc_url_raw(wp_unslash($_POST['return_url'])) : home_url('/');
+        $return_url = $this->clean_page_url($return_url);
+
+        if (!$this->table_exists()) {
+            wp_safe_redirect(add_query_arg('mc_error', 'table', $return_url));
+            exit;
+        }
+
+        if (!isset($_POST['mc_nonce']) || !wp_verify_nonce($_POST['mc_nonce'], 'mc_bewerbung_submit')) {
+            wp_safe_redirect(add_query_arg('mc_error', 'nonce', $return_url));
+            exit;
+        }
+
+        $settings = $this->get_settings();
+        $email_field_enabled = $settings['email_field_enabled'] === '1';
+        $email_required = $settings['email_required'] === '1';
+        $real_name_required = $settings['real_name_required'] === '1';
+        $prevent_duplicate_pending = $settings['prevent_duplicate_pending'] === '1';
+        $reason_min_length = $this->get_reason_min_length($settings);
+
+        $real_name = isset($_POST['real_name']) ? trim(sanitize_text_field(wp_unslash($_POST['real_name']))) : '';
+        $minecraft_name = isset($_POST['minecraft_name']) ? trim(sanitize_text_field(wp_unslash($_POST['minecraft_name']))) : '';
+        $edition = isset($_POST['edition']) ? strtolower(trim(sanitize_text_field(wp_unslash($_POST['edition'])))) : '';
+        $age = isset($_POST['age']) ? trim(sanitize_text_field(wp_unslash($_POST['age']))) : '';
+        $email = ($email_field_enabled && isset($_POST['email'])) ? sanitize_email(wp_unslash($_POST['email'])) : '';
+        $discord_name = isset($_POST['discord_name']) ? trim(sanitize_text_field(wp_unslash($_POST['discord_name']))) : '';
+        $discord_name = mb_substr($discord_name, 0, 100);
+        $reason = isset($_POST['reason']) ? trim(sanitize_textarea_field(wp_unslash($_POST['reason']))) : '';
+        $rules_accepted = isset($_POST['rules_accepted']) ? 1 : 0;
+
+        if ($real_name_required) {
+            if ($real_name === '' || mb_strlen($real_name) < 2) {
+                wp_safe_redirect(add_query_arg('mc_error', 'real_name', $return_url));
+                exit;
+            }
+        } elseif ($real_name !== '' && mb_strlen($real_name) < 2) {
+            wp_safe_redirect(add_query_arg('mc_error', 'real_name', $return_url));
+            exit;
+        }
+
+        if (!in_array($edition, array('java', 'bedrock'), true)) {
+            wp_safe_redirect(add_query_arg('mc_error', 'edition', $return_url));
+            exit;
+        }
+
+        if (!$this->valid_minecraft_name($minecraft_name, $edition)) {
+            wp_safe_redirect(add_query_arg('mc_error', 'name', $return_url));
+            exit;
+        }
+
+        $age_int = intval($age);
+        if ($age === '' || !is_numeric($age) || $age_int < 1 || $age_int > 120) {
+            wp_safe_redirect(add_query_arg('mc_error', 'age', $return_url));
+            exit;
+        }
+
+        if (!empty($email) && !is_email($email)) {
+            wp_safe_redirect(add_query_arg('mc_error', 'email', $return_url));
+            exit;
+        }
+
+        if ($email_field_enabled && $email_required && empty($email)) {
+            wp_safe_redirect(add_query_arg('mc_error', 'email_required', $return_url));
+            exit;
+        }
+
+        if (mb_strlen($reason) < $reason_min_length) {
+            wp_safe_redirect(add_query_arg('mc_error', 'reason', $return_url));
+            exit;
+        }
+
+        if (!$rules_accepted) {
+            wp_safe_redirect(add_query_arg('mc_error', 'rules', $return_url));
+            exit;
+        }
+
+        global $wpdb;
+
+        if ($prevent_duplicate_pending) {
+            $existing_pending = $wpdb->get_var($wpdb->prepare(
+                "SELECT id FROM {$this->table_name} WHERE minecraft_name = %s AND status = 'pending'",
+                $minecraft_name
+            ));
+
+            if ($existing_pending) {
+                wp_safe_redirect(add_query_arg('mc_error', 'duplicate', $return_url));
+                exit;
+            }
+        }
+
+        $saved = $wpdb->insert(
+            $this->table_name,
+            array(
+                'minecraft_name' => $minecraft_name,
+                'real_name' => $real_name,
+                'discord_name' => $discord_name,
+                'edition' => $edition,
+                'age' => (string) $age_int,
+                'email' => $email,
+                'reason' => $reason,
+                'rules_accepted' => $rules_accepted,
+                'status' => 'pending',
+                'created_at' => current_time('mysql'),
+            ),
+            array('%s', '%s', '%s', '%s', '%s', '%s', '%s', '%d', '%s', '%s')
+        );
+
+        if (!$saved) {
+            wp_safe_redirect(add_query_arg('mc_error', 'save', $return_url));
+            exit;
+        }
+
+        $notification_data = array(
+            'real_name' => isset($real_name) ? $real_name : '',
+            'minecraft_name' => $minecraft_name,
+            'discord_name' => $discord_name,
+            'edition' => $edition,
+            'age' => (string) $age_int,
+            'email' => $email,
+            'reason' => $reason,
+        );
+
+        $this->send_new_application_notification($notification_data);
+        $this->send_discord_notification($notification_data);
+
+        wp_safe_redirect(add_query_arg('mc_success', '1', $return_url));
+        exit;
+    }
+
+    public function add_admin_menu() {
+        add_menu_page(
+            'Minecraft Bewerbungen',
+            'MC Bewerbungen',
+            'manage_options',
+            'minecraft-bewerbungen',
+            array($this, 'render_admin_page'),
+            'dashicons-groups',
+            26
+        );
+
+        add_submenu_page(
+            'minecraft-bewerbungen',
+            'Einstellungen',
+            'Einstellungen',
+            'manage_options',
+            'minecraft-bewerbungen-settings',
+            array($this, 'render_settings_page')
+        );
+    }
+
+    public function render_admin_page() {
+        if (!current_user_can('manage_options')) {
+            wp_die('Keine Berechtigung.');
+        }
+
+        global $wpdb;
+
+        $view_id = isset($_GET['view']) ? absint($_GET['view']) : 0;
+
+        if ($view_id > 0) {
+            $row = $this->table_exists()
+                ? $wpdb->get_row($wpdb->prepare("SELECT * FROM {$this->table_name} WHERE id = %d", $view_id))
+                : null;
+
+            if ($row) {
+                $this->render_detail_page($row);
+                return;
+            }
+
+            ?>
+            <div class="wrap">
+                <h1>Minecraft Bewerbungen</h1>
+                <div class="notice notice-error"><p>Diese Bewerbung wurde nicht gefunden (evtl. bereits gelöscht).</p></div>
+                <p><a class="button" href="<?php echo esc_url(admin_url('admin.php?page=minecraft-bewerbungen')); ?>">&larr; Zurück zur Übersicht</a></p>
+            </div>
+            <?php
+            return;
+        }
+
+        $rows = array();
+        $search = isset($_GET['s']) ? trim(sanitize_text_field(wp_unslash($_GET['s']))) : '';
+
+        if ($this->table_exists()) {
+            if ($search !== '') {
+                $like = '%' . $wpdb->esc_like($search) . '%';
+                $rows = $wpdb->get_results($wpdb->prepare(
+                    "SELECT * FROM {$this->table_name}
+                     WHERE minecraft_name LIKE %s
+                        OR real_name LIKE %s
+                        OR discord_name LIKE %s
+                        OR email LIKE %s
+                        OR age LIKE %s
+                        OR admin_note LIKE %s
+                     ORDER BY created_at DESC",
+                    $like, $like, $like, $like, $like, $like
+                ));
+            } else {
+                $rows = $wpdb->get_results("SELECT * FROM {$this->table_name} ORDER BY created_at DESC");
+            }
+        }
+
+        ?>
+        <div class="wrap">
+            <h1>Minecraft Bewerbungen</h1>
+
+            <?php if (isset($_GET['deleted'])) : ?>
+                <div class="notice notice-success is-dismissible"><p>Bewerbung wurde gelöscht.</p></div>
+            <?php endif; ?>
+
+            <?php if (!$this->table_exists()) : ?>
+                <div class="notice notice-error"><p>Die Datenbanktabelle fehlt. Bitte Plugin deaktivieren und wieder aktivieren.</p></div>
+            <?php endif; ?>
+
+            <form method="get" style="margin:16px 0;max-width:520px;display:flex;gap:8px;align-items:center;">
+                <input type="hidden" name="page" value="minecraft-bewerbungen">
+                <input type="search" name="s" value="<?php echo esc_attr($search); ?>" placeholder="Suche: Minecraft-Name, echter Name, Discord-Name, E-Mail, Alter, Notiz" class="regular-text">
+                <button class="button button-primary" type="submit">Suchen</button>
+                <?php if ($search !== '') : ?>
+                    <a class="button" href="<?php echo esc_url(admin_url('admin.php?page=minecraft-bewerbungen')); ?>">Zurücksetzen</a>
+                <?php endif; ?>
+            </form>
+
+            <?php if ($search !== '') : ?>
+                <p><?php echo esc_html(sprintf('%d Ergebnis(se) für "%s"', count($rows), $search)); ?></p>
+            <?php endif; ?>
+
+            <p class="description" style="margin:0 0 12px;">Nur die wichtigsten Angaben werden hier angezeigt. Echter Name, Discord, Edition, Alter, E-Mail, Begründung und Notiz stehen auf der Detailseite (📋 Details).</p>
+
+            <style>
+                @media (max-width: 782px) {
+                    .mc-app-admin-table thead { display: none; }
+                    .mc-app-admin-table, .mc-app-admin-table tbody { display: block; width: 100%; }
+                    .mc-app-admin-table tr {
+                        display: flex;
+                        flex-direction: column;
+                        width: 100%;
+                        margin-bottom: 16px;
+                        border: 1px solid #dcdcde;
+                        border-radius: 8px;
+                        overflow: hidden;
+                        box-shadow: 0 1px 2px rgba(0,0,0,.06);
+                        background: #fff;
+                    }
+                    .mc-app-admin-table td {
+                        display: block;
+                        width: auto;
+                        border: none;
+                        border-bottom: 1px solid #f0f0f1;
+                        padding: 10px 14px;
+                        overflow-wrap: break-word;
+                        word-break: break-word;
+                    }
+                    .mc-app-admin-table td code {
+                        white-space: normal !important;
+                        word-break: break-word;
+                    }
+                    .mc-app-admin-table td[data-label="Whitelist/Webhook"] * {
+                        white-space: normal !important;
+                        max-width: 100% !important;
+                    }
+                    .mc-app-admin-table td:last-child { border-bottom: none; }
+                    .mc-app-admin-table td::before {
+                        content: attr(data-label);
+                        display: block;
+                        font-size: 11px;
+                        text-transform: uppercase;
+                        letter-spacing: .03em;
+                        color: #787c82;
+                        margin-bottom: 3px;
+                    }
+                    /* Name, Status und die Buttons stehen ganz oben in der Karte,
+                       damit man sie ohne Scrollen sofort sieht/antippen kann */
+                    .mc-app-admin-table td[data-label="Minecraft"] { order: -3; padding-top: 14px; }
+                    .mc-app-admin-table td[data-label="Minecraft"]::before { display: none; }
+                    .mc-app-admin-table td[data-label="Minecraft"] strong { font-size: 16px; }
+                    .mc-app-admin-table td[data-label="Status"] { order: -2; }
+                    .mc-app-admin-table td[data-label="Notiz"] { order: -1.5; }
+                    .mc-app-admin-table td[data-label="Aktion"] {
+                        order: -1;
+                        background: #f6f7f7;
+                        padding-top: 14px;
+                        padding-bottom: 14px;
+                    }
+                    .mc-app-admin-table td[data-label="Aktion"]::before { display: none; }
+                }
+            </style>
+
+            <table class="widefat fixed striped mc-app-admin-table">
+                <thead>
+                    <tr>
+                        <th>Minecraft</th>
+                        <th>Status</th>
+                        <th>Bearbeitet von</th>
+                        <th>Notiz</th>
+                        <th>Whitelist/Webhook</th>
+                        <th>Datum</th>
+                        <th>Aktion</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <?php if (empty($rows)) : ?>
+                        <tr><td colspan="7"><?php echo $search !== '' ? 'Keine Bewerbungen für diese Suche gefunden.' : 'Noch keine Bewerbungen vorhanden.'; ?></td></tr>
+                    <?php else : ?>
+                        <?php foreach ($rows as $row) : ?>
+                            <tr>
+                                <td data-label="Minecraft"><a href="<?php echo esc_url(admin_url('admin.php?page=minecraft-bewerbungen&view=' . $row->id)); ?>"><strong><?php echo esc_html($row->minecraft_name); ?></strong></a></td>
+                                <td data-label="Status"><strong><?php echo esc_html($this->status_label($row->status)); ?></strong></td>
+                                <td data-label="Bearbeitet von"><?php echo !empty($row->decided_by) ? esc_html($row->decided_by) : '<span style="color:#c3c4c7;">–</span>'; ?></td>
+                                <td data-label="Notiz"><?php
+                                    $note_preview = isset($row->admin_note) ? trim($row->admin_note) : '';
+                                    if ($note_preview !== '') {
+                                        $short_note = mb_substr($note_preview, 0, 30);
+                                        if (mb_strlen($note_preview) > 30) {
+                                            $short_note .= '…';
+                                        }
+                                        $note_tooltip = $note_preview;
+                                        if (!empty($row->note_author)) {
+                                            $note_tooltip .= "\n– " . $row->note_author;
+                                            if (!empty($row->note_updated_at)) {
+                                                $note_tooltip .= ' (' . $row->note_updated_at . ')';
+                                            }
+                                        }
+                                        echo '<span title="' . esc_attr($note_tooltip) . '" style="cursor:help;">📝 ' . esc_html($short_note) . '</span>';
+                                    } else {
+                                        echo '<span style="color:#c3c4c7;">–</span>';
+                                    }
+                                ?></td>
+                                <td data-label="Whitelist/Webhook"><?php echo $this->render_webhook_status_cell($row); ?></td>
+                                <td data-label="Datum"><?php echo esc_html($row->created_at); ?></td>
+                                <td data-label="Aktion">
+                                    <a class="button" href="<?php echo esc_url(admin_url('admin.php?page=minecraft-bewerbungen&view=' . $row->id)); ?>" style="display:block;text-align:center;margin-bottom:8px;">📋 Details</a>
+
+                                    <?php if ($row->status === 'pending') : ?>
+                                        <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" style="margin-bottom:6px;">
+                                            <?php wp_nonce_field('mc_status_' . $row->id, 'mc_status_nonce'); ?>
+                                            <input type="hidden" name="action" value="mc_bewerbung_status">
+                                            <input type="hidden" name="application_id" value="<?php echo esc_attr($row->id); ?>">
+                                            <input type="hidden" name="new_status" value="accepted">
+                                            <button class="button button-primary" type="submit">Annehmen + E-Mail</button>
+                                        </form>
+
+                                        <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+                                            <?php wp_nonce_field('mc_status_' . $row->id, 'mc_status_nonce'); ?>
+                                            <input type="hidden" name="action" value="mc_bewerbung_status">
+                                            <input type="hidden" name="application_id" value="<?php echo esc_attr($row->id); ?>">
+                                            <input type="hidden" name="new_status" value="rejected">
+                                            <button class="button" type="submit">Ablehnen + E-Mail</button>
+                                        </form>
+                                    <?php elseif ($row->status === 'accepted') : ?>
+                                        <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" onsubmit="return confirm('Spieler wirklich von der Whitelist entfernen?');">
+                                            <?php wp_nonce_field('mc_remove_' . $row->id, 'mc_remove_nonce'); ?>
+                                            <input type="hidden" name="action" value="mc_bewerbung_remove">
+                                            <input type="hidden" name="application_id" value="<?php echo esc_attr($row->id); ?>">
+                                            <button class="button" type="submit">🗑️ Entfernen</button>
+                                        </form>
+                                    <?php else : ?>
+                                        Bereits bearbeitet
+                                    <?php endif; ?>
+
+                                    <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" style="margin-top:8px;" onsubmit="return confirm('Möchtest du diese Bewerbung wirklich dauerhaft löschen? Diese Aktion kann nicht rückgängig gemacht werden.');">
+                                        <?php wp_nonce_field('mc_delete_' . $row->id, 'mc_delete_nonce'); ?>
+                                        <input type="hidden" name="action" value="mc_bewerbung_delete">
+                                        <input type="hidden" name="application_id" value="<?php echo esc_attr($row->id); ?>">
+                                        <button class="button button-link-delete" type="submit">Löschen</button>
+                                    </form>
+                                </td>
+                            </tr>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
+                </tbody>
+            </table>
+        </div>
+        <?php
+    }
+
+    public function render_settings_page() {
+        if (!current_user_can('manage_options')) {
+            wp_die('Keine Berechtigung.');
+        }
+
+        $settings = $this->get_settings();
+
+        ?>
+        <div class="wrap">
+            <h1>Minecraft Bewerbungen – Einstellungen</h1>
+
+            <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+                <?php wp_nonce_field('mc_bewerbung_settings', 'mc_settings_nonce'); ?>
+                <input type="hidden" name="action" value="mc_bewerbung_settings">
+
+                <h2>Formular-Einstellungen</h2>
+                <table class="form-table">
+                    <tr>
+                        <th><label for="real_name_required">Echter Name als Pflichtfeld</label></th>
+                        <td>
+                            <label>
+                                <input type="checkbox" id="real_name_required" name="real_name_required" value="1" <?php checked($settings['real_name_required'], '1'); ?>>
+                                Ja, der echte Name muss angegeben werden
+                            </label>
+                            <p class="description">Wenn deaktiviert, ist das Feld im Formular optional (bleibt aber sichtbar).</p>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th><label for="email_field_enabled">E-Mail-Feld anzeigen</label></th>
+                        <td>
+                            <label>
+                                <input type="checkbox" id="email_field_enabled" name="email_field_enabled" value="1" <?php checked($settings['email_field_enabled'], '1'); ?>>
+                                Ja, das E-Mail-Feld im Bewerbungsformular anzeigen
+                            </label>
+                            <p class="description">Wenn deaktiviert, wird das Feld im Formular ausgeblendet und keine E-Mail gespeichert.</p>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th><label for="email_required">E-Mail als Pflichtfeld</label></th>
+                        <td>
+                            <label>
+                                <input type="checkbox" id="email_required" name="email_required" value="1" <?php checked($settings['email_required'], '1'); ?>>
+                                Ja, eine E-Mail-Adresse muss angegeben werden
+                            </label>
+                            <p class="description">Wirkt nur, wenn das E-Mail-Feld oben aktiviert ist.</p>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th><label for="reason_min_length">Mindestlänge der Begründung</label></th>
+                        <td>
+                            <input type="number" min="1" step="1" id="reason_min_length" name="reason_min_length" value="<?php echo esc_attr($this->get_reason_min_length($settings)); ?>" style="width:100px;">
+                            <p class="description">Wie viele Zeichen jemand mindestens im Feld „Warum möchtest du auf den Server?" schreiben muss.</p>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th><label for="prevent_duplicate_pending">Doppelte Bewerbungen verhindern</label></th>
+                        <td>
+                            <label>
+                                <input type="checkbox" id="prevent_duplicate_pending" name="prevent_duplicate_pending" value="1" <?php checked($settings['prevent_duplicate_pending'], '1'); ?>>
+                                Ja, keine weitere Bewerbung mit demselben Minecraft-Namen zulassen, solange eine Bewerbung dieses Namens noch offen (ausstehend) ist
+                            </label>
+                        </td>
+                    </tr>
+                </table>
+
+                <h2>Benachrichtigung bei neuer Bewerbung</h2>
+                <table class="form-table">
+                    <tr>
+                        <th><label for="admin_notify_enabled">Benachrichtigung aktivieren</label></th>
+                        <td>
+                            <label>
+                                <input type="checkbox" id="admin_notify_enabled" name="admin_notify_enabled" value="1" <?php checked($settings['admin_notify_enabled'], '1'); ?>>
+                                Ja, mir eine E-Mail senden, wenn eine neue Bewerbung eingeht
+                            </label>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th><label for="admin_notify_email">Empfänger-E-Mail</label></th>
+                        <td>
+                            <input class="regular-text" type="email" id="admin_notify_email" name="admin_notify_email" value="<?php echo esc_attr($settings['admin_notify_email']); ?>" placeholder="deine@email.de">
+                        </td>
+                    </tr>
+                    <tr>
+                        <th><label for="admin_notify_subject">Betreff</label></th>
+                        <td>
+                            <input class="regular-text" id="admin_notify_subject" name="admin_notify_subject" value="<?php echo esc_attr($settings['admin_notify_subject']); ?>">
+                        </td>
+                    </tr>
+                    <tr>
+                        <th><label for="admin_notify_message">Nachricht</label></th>
+                        <td>
+                            <textarea class="large-text" rows="8" id="admin_notify_message" name="admin_notify_message"><?php echo esc_textarea($settings['admin_notify_message']); ?></textarea>
+                            <p class="description">Platzhalter: {real_name}, {minecraft_name}, {discord_name}, {edition}, {age}, {email}, {reason}</p>
+                        </td>
+                    </tr>
+                </table>
+
+                <h2>Discord-Webhook bei neuer Bewerbung</h2>
+                <table class="form-table">
+                    <tr>
+                        <th><label for="discord_notify_enabled">Discord-Benachrichtigung aktivieren</label></th>
+                        <td>
+                            <label>
+                                <input type="checkbox" id="discord_notify_enabled" name="discord_notify_enabled" value="1" <?php checked($settings['discord_notify_enabled'], '1'); ?>>
+                                Ja, neue Bewerbungen an einen Discord-Kanal senden
+                            </label>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th><label for="discord_webhook_url">Discord-Webhook-URL</label></th>
+                        <td>
+                            <input class="large-text" type="url" id="discord_webhook_url" name="discord_webhook_url" value="<?php echo esc_attr($settings['discord_webhook_url']); ?>" placeholder="https://discord.com/api/webhooks/...">
+                            <p class="description">In Discord: Kanal bearbeiten → Integrationen → Webhooks → Neuer Webhook → Webhook-URL kopieren.</p>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th><label for="discord_message">Discord-Nachricht</label></th>
+                        <td>
+                            <textarea class="large-text" rows="8" id="discord_message" name="discord_message"><?php echo esc_textarea($settings['discord_message']); ?></textarea>
+                            <p class="description">Platzhalter: {real_name}, {minecraft_name}, {discord_name}, {edition}, {age}, {email}, {reason}</p>
+                        </td>
+                    </tr>
+                </table>
+
+                <h2>E-Mail</h2>
+                <table class="form-table">
+                    <tr>
+                        <th><label for="from_name">Absendername</label></th>
+                        <td>
+                            <input class="regular-text" id="from_name" name="from_name" value="<?php echo esc_attr($settings['from_name']); ?>" placeholder="New Block Order">
+                        </td>
+                    </tr>
+                    <tr>
+                        <th><label for="from_email">Absender-E-Mail</label></th>
+                        <td>
+                            <input class="regular-text" type="email" id="from_email" name="from_email" value="<?php echo esc_attr($settings['from_email']); ?>" placeholder="noreply@new-block-order.de">
+                            <p class="description">Optional. Wenn leer, nutzt WordPress seine Standardadresse.</p>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th><label for="accepted_subject">Betreff bei Annahme</label></th>
+                        <td><input class="regular-text" id="accepted_subject" name="accepted_subject" value="<?php echo esc_attr($settings['accepted_subject']); ?>"></td>
+                    </tr>
+                    <tr>
+                        <th><label for="accepted_message">Nachricht bei Annahme</label></th>
+                        <td>
+                            <textarea class="large-text" rows="8" id="accepted_message" name="accepted_message"><?php echo esc_textarea($settings['accepted_message']); ?></textarea>
+                            <p class="description">Platzhalter: {minecraft_name}, {real_name}, {discord_name}, {edition}</p>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th><label for="rejected_subject">Betreff bei Ablehnung</label></th>
+                        <td><input class="regular-text" id="rejected_subject" name="rejected_subject" value="<?php echo esc_attr($settings['rejected_subject']); ?>"></td>
+                    </tr>
+                    <tr>
+                        <th><label for="rejected_message">Nachricht bei Ablehnung</label></th>
+                        <td>
+                            <textarea class="large-text" rows="8" id="rejected_message" name="rejected_message"><?php echo esc_textarea($settings['rejected_message']); ?></textarea>
+                            <p class="description">Platzhalter: {minecraft_name}, {real_name}, {discord_name}, {edition}</p>
+                        </td>
+                    </tr>
+                </table>
+
+                <h2>Formular einbinden</h2>
+                <div style="background:#fff;border-left:4px solid #46b450;padding:14px 16px;margin:12px 0 18px;max-width:900px;">
+                    <p>Um das Bewerbungsformular auf einer WordPress-Seite anzuzeigen, füge dort einen <strong>Shortcode</strong>-Block ein.</p>
+                    <p>Shortcode:</p>
+                    <p><code>[minecraft_bewerbung]</code></p>
+                    <p>Danach die Seite speichern oder aktualisieren.</p>
+                </div>
+
+                <h2>Whitelist Webhook</h2>
+
+                <div style="background:#fff;border-left:4px solid #2271b1;padding:14px 16px;margin:12px 0 18px;max-width:900px;">
+                    <h3 style="margin-top:0;">So bindest du den Webhook ein</h3>
+
+                    <p>
+                        Der Pfad <code>/whitelist</code> ist <strong>keine WordPress-Seite</strong>.
+                        Das ist die Adresse des kleinen Webhook-Programms auf deinem Root-Server.
+                    </p>
+
+                    <p>
+                        Da deine Webseite über WordPress.com läuft, sollte der Webhook über eine Subdomain laufen, zum Beispiel:
+                    </p>
+
+                    <p>
+                        <code>https://api.newblockorder.de/whitelist</code>
+                    </p>
+
+                    <ol>
+                        <li>Erstelle bei deinem Domain-Anbieter einen DNS-Eintrag:<br>
+                            <code>A&nbsp;&nbsp;api&nbsp;&nbsp;IP-DEINES-ROOT-SERVERS</code>
+                        </li>
+                        <li>Auf dem Root-Server läuft das Webhook-Programm intern auf:<br>
+                            <code>http://127.0.0.1:8099/whitelist</code>
+                        </li>
+                        <li>Nginx leitet öffentlich weiter von:<br>
+                            <code>https://api.newblockorder.de/whitelist</code><br>
+                            nach:<br>
+                            <code>http://127.0.0.1:8099/whitelist</code>
+                        </li>
+                        <li>Trage hier unten als Webhook-URL ein:<br>
+                            <code>https://api.newblockorder.de/whitelist</code>
+                        </li>
+                        <li>Der geheime Schlüssel muss exakt gleich sein wie in der Datei <code>config.json</code> auf dem Root-Server.</li>
+                    </ol>
+
+                    <p>
+                        Beim Klick auf <strong>Annehmen</strong> sendet WordPress dann automatisch die Bewerbung an den Root-Server.
+                        Java wird als <code>whitelist add NAME</code> gesendet, Bedrock als <code>fwhitelist add NAME</code>.
+                        Beim Klick auf <strong>Von Whitelist entfernen</strong> wird entsprechend <code>whitelist remove NAME</code>
+                        bzw. <code>fwhitelist remove NAME</code> gesendet.
+                    </p>
+                    <p>
+                        Damit dein Root-Server-Skript zwischen Hinzufügen und Entfernen unterscheiden kann, enthält der
+                        JSON-Payload zusätzlich ein Feld <code>"action"</code> mit dem Wert <code>"add"</code> oder <code>"remove"</code>
+                        (unabhängig vom bereits enthaltenen <code>"command"</code>-Feld). Falls dein Skript den Befehl selbst anhand
+                        einer festen Konfiguration baut (statt das <code>command</code>-Feld zu übernehmen), muss es entsprechend
+                        um einen "Remove"-Befehl ergänzt werden.
+                    </p>
+
+                    <h3>Wichtig für die Erfolgs-Anzeige</h3>
+                    <p>
+                        Ein HTTP-200-Status bedeutet nur, dass die Anfrage beim Root-Server angekommen ist – nicht, dass Minecraft
+                        den Spieler auch wirklich gefunden hat (z. B. meldet Floodgate bei falsch geschriebenen oder nicht
+                        existierenden Bedrock-Namen oft <code>Unknown player</code>). Damit das Plugin das im Backend als
+                        „❌ Fehlgeschlagen" statt „✅ Erfolgreich" anzeigen kann, sollte das Webhook-Programm auf dem Root-Server
+                        idealerweise die Konsolenausgabe des Minecraft-Befehls unverändert zurückgeben, zum Beispiel:
+                    </p>
+                    <ul style="list-style:disc;margin-left:20px;">
+                        <li>Am zuverlässigsten: JSON mit explizitem Erfolgsfeld, z. B. <code>{"success": false, "message": "Unknown player"}</code> (auch <code>"ok"</code> statt <code>"success"</code> sowie <code>"status"</code> mit "ok"/"failed" werden erkannt). Das Textfeld darf <code>message</code>, <code>output</code>, <code>error</code> oder <code>reason</code> heißen. Dieses Format wird auch bei HTTP-Fehlercodes (z. B. 500) korrekt ausgewertet.</li>
+                        <li>Alternativ reicht auch reiner Text wie <code>Added NAME to the whitelist</code> bzw. <code>Unknown player</code> – das Plugin erkennt gängige Erfolgs- und Fehlermeldungen (Deutsch/Englisch) automatisch.</li>
+                    </ul>
+                    <p>
+                        Ist die Antwort nicht eindeutig zuordenbar, zeigt das Backend „⚠️ Bitte prüfen" an – dann lohnt sich ein Blick
+                        auf die angezeigte Rohantwort unter dem Badge.
+                    </p>
+                </div>
+
+                <table class="form-table">
+                    <tr>
+                        <th><label for="webhook_url">Webhook-URL</label></th>
+                        <td>
+                            <input class="regular-text" type="url" id="webhook_url" name="webhook_url" value="<?php echo esc_attr($settings['webhook_url']); ?>" placeholder="https://api.newblockorder.de/whitelist">
+                            <p class="description">Diese URL zeigt später auf deinen Root-Server. Wenn das Feld leer ist, wird nur der Status gesetzt und die E-Mail gesendet.</p>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th><label for="webhook_secret">Geheimer Schlüssel</label></th>
+                        <td>
+                            <input class="regular-text" type="text" id="webhook_secret" name="webhook_secret" value="<?php echo esc_attr($settings['webhook_secret']); ?>">
+                            <p class="description">Muss später exakt mit dem Secret auf dem Root-Server übereinstimmen.</p>
+                        </td>
+                    </tr>
+                </table>
+
+                <h3>Eigene Texte für die Backend-Anzeige (optional)</h3>
+                <p class="description" style="max-width:640px;">
+                    Standardmäßig zeigt das Backend die Original-Antwort deines Root-Server-Skripts an (z. B. „Unknown player").
+                    Falls du keinen Zugriff auf das Skript hast oder lieber einen eigenen, verständlicheren Text zeigen möchtest,
+                    kannst du hier feste Texte hinterlegen. Die Original-Antwort bleibt dann trotzdem als Tooltip beim
+                    Drüberhovern über die Meldung sichtbar – für die Fehlersuche geht nichts verloren.
+                </p>
+                <table class="form-table">
+                    <tr>
+                        <th><label for="webhook_success_text">Text bei Erfolg</label></th>
+                        <td>
+                            <input class="regular-text" type="text" id="webhook_success_text" name="webhook_success_text" value="<?php echo esc_attr($settings['webhook_success_text']); ?>" placeholder="z. B. Spieler wurde erfolgreich whitelistet.">
+                            <p class="description">Leer lassen, um die Original-Antwort des Root-Servers anzuzeigen.</p>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th><label for="webhook_failed_text">Text bei Fehlschlag</label></th>
+                        <td>
+                            <input class="regular-text" type="text" id="webhook_failed_text" name="webhook_failed_text" value="<?php echo esc_attr($settings['webhook_failed_text']); ?>" placeholder="z. B. Fehlgeschlagen – Spieler manuell prüfen.">
+                            <p class="description">Leer lassen, um die Original-Antwort des Root-Servers anzuzeigen.</p>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th><label for="webhook_warning_text">Text bei unklarer Antwort</label></th>
+                        <td>
+                            <input class="regular-text" type="text" id="webhook_warning_text" name="webhook_warning_text" value="<?php echo esc_attr($settings['webhook_warning_text']); ?>" placeholder="z. B. Bitte manuell im Server prüfen.">
+                            <p class="description">Leer lassen, um die Original-Antwort des Root-Servers anzuzeigen.</p>
+                        </td>
+                    </tr>
+                </table>
+
+                <p><button class="button button-primary" type="submit">Speichern</button></p>
+            </form>
+        </div>
+        <?php
+    }
+
+    public function handle_settings_save() {
+        if (!current_user_can('manage_options')) {
+            wp_die('Keine Berechtigung.');
+        }
+
+        if (!isset($_POST['mc_settings_nonce']) || !wp_verify_nonce($_POST['mc_settings_nonce'], 'mc_bewerbung_settings')) {
+            wp_die('Sicherheitsprüfung fehlgeschlagen.');
+        }
+
+        $reason_min_length = isset($_POST['reason_min_length']) ? intval($_POST['reason_min_length']) : 5;
+        if ($reason_min_length < 1) {
+            $reason_min_length = 1;
+        }
+
+        $settings = array(
+            'real_name_required' => isset($_POST['real_name_required']) ? '1' : '0',
+            'email_field_enabled' => isset($_POST['email_field_enabled']) ? '1' : '0',
+            'email_required' => isset($_POST['email_required']) ? '1' : '0',
+            'prevent_duplicate_pending' => isset($_POST['prevent_duplicate_pending']) ? '1' : '0',
+            'reason_min_length' => (string) $reason_min_length,
+            'admin_notify_enabled' => isset($_POST['admin_notify_enabled']) ? '1' : '0',
+            'admin_notify_email' => isset($_POST['admin_notify_email']) ? sanitize_email(wp_unslash($_POST['admin_notify_email'])) : '',
+            'admin_notify_subject' => isset($_POST['admin_notify_subject']) ? sanitize_text_field(wp_unslash($_POST['admin_notify_subject'])) : '',
+            'admin_notify_message' => isset($_POST['admin_notify_message']) ? sanitize_textarea_field(wp_unslash($_POST['admin_notify_message'])) : '',
+            'discord_notify_enabled' => isset($_POST['discord_notify_enabled']) ? '1' : '0',
+            'discord_webhook_url' => isset($_POST['discord_webhook_url']) ? esc_url_raw(wp_unslash($_POST['discord_webhook_url'])) : '',
+            'discord_message' => isset($_POST['discord_message']) ? sanitize_textarea_field(wp_unslash($_POST['discord_message'])) : '',
+            'from_name' => isset($_POST['from_name']) ? sanitize_text_field(wp_unslash($_POST['from_name'])) : '',
+            'from_email' => isset($_POST['from_email']) ? sanitize_email(wp_unslash($_POST['from_email'])) : '',
+            'accepted_subject' => isset($_POST['accepted_subject']) ? sanitize_text_field(wp_unslash($_POST['accepted_subject'])) : '',
+            'accepted_message' => isset($_POST['accepted_message']) ? sanitize_textarea_field(wp_unslash($_POST['accepted_message'])) : '',
+            'rejected_subject' => isset($_POST['rejected_subject']) ? sanitize_text_field(wp_unslash($_POST['rejected_subject'])) : '',
+            'rejected_message' => isset($_POST['rejected_message']) ? sanitize_textarea_field(wp_unslash($_POST['rejected_message'])) : '',
+            'webhook_url' => isset($_POST['webhook_url']) ? esc_url_raw(wp_unslash($_POST['webhook_url'])) : '',
+            'webhook_secret' => isset($_POST['webhook_secret']) ? sanitize_text_field(wp_unslash($_POST['webhook_secret'])) : '',
+            'webhook_success_text' => isset($_POST['webhook_success_text']) ? trim(sanitize_text_field(wp_unslash($_POST['webhook_success_text']))) : '',
+            'webhook_failed_text' => isset($_POST['webhook_failed_text']) ? trim(sanitize_text_field(wp_unslash($_POST['webhook_failed_text']))) : '',
+            'webhook_warning_text' => isset($_POST['webhook_warning_text']) ? trim(sanitize_text_field(wp_unslash($_POST['webhook_warning_text']))) : '',
+        );
+
+        update_option($this->option_name, $settings);
+
+        wp_safe_redirect(admin_url('admin.php?page=minecraft-bewerbungen-settings&saved=1'));
+        exit;
+    }
+
+    private function send_status_email($application, $status) {
+        if (empty($application->email) || !is_email($application->email)) {
+            return false;
+        }
+
+        $settings = $this->get_settings();
+
+        if ($status === 'accepted') {
+            $subject = $settings['accepted_subject'];
+            $message = $settings['accepted_message'];
+        } else {
+            $subject = $settings['rejected_subject'];
+            $message = $settings['rejected_message'];
+        }
+
+        $replacements = array(
+            '{minecraft_name}' => $application->minecraft_name,
+            '{real_name}' => isset($application->real_name) ? $application->real_name : '',
+            '{discord_name}' => !empty($application->discord_name) ? $application->discord_name : '-',
+            '{edition}' => $this->edition_label($application->edition),
+        );
+
+        $subject = strtr($subject, $replacements);
+        $message = strtr($message, $replacements);
+
+        $headers = array('Content-Type: text/plain; charset=UTF-8');
+
+        if (!empty($settings['from_name']) && !empty($settings['from_email']) && is_email($settings['from_email'])) {
+            $headers[] = 'From: ' . sanitize_text_field($settings['from_name']) . ' <' . sanitize_email($settings['from_email']) . '>';
+        } elseif (!empty($settings['from_name'])) {
+            $headers[] = 'From: ' . sanitize_text_field($settings['from_name']) . ' <' . get_option('admin_email') . '>';
+        }
+
+        return wp_mail($application->email, $subject, $message, $headers);
+    }
+
+    private function call_whitelist_webhook($application, $action = 'add') {
+        $settings = $this->get_settings();
+        $command = $this->webhook_command($application, $action);
+
+        if (empty($settings['webhook_url'])) {
+            return array(
+                'success' => null,
+                'message' => 'Kein Webhook eingerichtet.',
+            );
+        }
+
+        $payload = array(
+            'secret' => $settings['webhook_secret'],
+            'action' => $action,
+            'minecraft_name' => $application->minecraft_name,
+            'real_name' => isset($application->real_name) ? $application->real_name : '',
+            'discord_name' => isset($application->discord_name) ? $application->discord_name : '',
+            'edition' => $application->edition,
+            'command' => $command,
+        );
+
+        $response = wp_remote_post($settings['webhook_url'], array(
+            'timeout' => 15,
+            'headers' => array(
+                'Content-Type' => 'application/json',
+            ),
+            'body' => wp_json_encode($payload),
+        ));
+
+        if (is_wp_error($response)) {
+            return array(
+                'success' => false,
+                'message' => 'Verbindungsfehler: ' . $response->get_error_message(),
+            );
+        }
+
+        $code = (int) wp_remote_retrieve_response_code($response);
+        $raw_body = trim(wp_remote_retrieve_body($response));
+
+        // Antwort auswerten – egal ob HTTP 2xx oder ein Fehlercode wie 500:
+        // Immer zuerst versuchen, ein sauberes JSON-Feld (success/ok/status/message) zu lesen,
+        // statt den rohen Antwort-Text (mit {}, "", etc.) direkt anzuzeigen.
+        $interpreted = $this->interpret_webhook_response($raw_body);
+        $display_text = $interpreted['text'] !== null ? $interpreted['text'] : '';
+
+        if (($code < 200 || $code >= 300) && $interpreted['success'] !== true) {
+            return array(
+                'success' => false,
+                'message' => $display_text !== '' ? $display_text : ('HTTP ' . $code),
+            );
+        }
+
+        if ($interpreted['success'] === true) {
+            return array(
+                'success' => true,
+                'message' => $display_text !== '' ? $display_text : 'Erfolgreich ausgeführt.',
+            );
+        }
+
+        if ($interpreted['success'] === false) {
+            return array(
+                'success' => false,
+                'message' => $display_text !== '' ? $display_text : 'Fehler laut Server-Antwort.',
+            );
+        }
+
+        return array(
+            'success' => 'warning',
+            'message' => $display_text !== '' ? $display_text : 'Antwort nicht eindeutig.',
+        );
+    }
+
+    /**
+     * Wertet die Rohantwort des Whitelist-Webhooks aus und liefert ein sauberes Ergebnis:
+     * - 'success': true = Erfolg erkannt, false = Fehler erkannt, null = nicht eindeutig
+     * - 'text': eine saubere, kurze Anzeige-Nachricht (nie rohes JSON mit {}/"")
+     *
+     * Erkennt sowohl JSON-Antworten (Felder success/ok/status + message/output/error/reason)
+     * als auch Klartext-Antworten wie "Unknown player" oder "Added NAME to the whitelist".
+     */
+    private function interpret_webhook_response($raw_body) {
+        $result = array('success' => null, 'text' => null);
+
+        if ($raw_body === '') {
+            return $result;
+        }
+
+        $decoded = json_decode($raw_body, true);
+
+        if (is_array($decoded)) {
+            if (array_key_exists('success', $decoded)) {
+                $result['success'] = (bool) $decoded['success'];
+            } elseif (array_key_exists('ok', $decoded)) {
+                $result['success'] = (bool) $decoded['ok'];
+            } elseif (isset($decoded['status']) && is_string($decoded['status'])) {
+                $status = strtolower($decoded['status']);
+                if (in_array($status, array('ok', 'success', 'done', 'whitelisted'), true)) {
+                    $result['success'] = true;
+                } elseif (in_array($status, array('failed', 'error', 'fail'), true)) {
+                    $result['success'] = false;
+                }
+            }
+
+            foreach (array('message', 'output', 'error', 'reason') as $key) {
+                if (isset($decoded[$key]) && is_string($decoded[$key]) && trim($decoded[$key]) !== '') {
+                    $result['text'] = trim($decoded[$key]);
+                    break;
+                }
+            }
+
+            if ($result['text'] !== null) {
+                return $result;
+            }
+        }
+
+        // Kein verwertbares JSON (oder JSON ohne Textfeld) – Klartext-Antwort verwenden
+        $clean = trim(wp_strip_all_tags($raw_body));
+        $result['text'] = $clean !== '' ? $clean : null;
+
+        if ($result['success'] === null && $result['text'] !== null) {
+            $failure_phrases = array(
+                'unknown player', 'unbekannter spieler', 'does not exist', 'existiert nicht',
+                'not found', 'nicht gefunden', 'no such player', 'kein spieler gefunden',
+                'invalid player', 'ungültiger spieler', 'error', 'fehler', 'failed', 'fehlgeschlagen',
+            );
+
+            foreach ($failure_phrases as $phrase) {
+                if (preg_match('/\b' . preg_quote($phrase, '/') . '\b/i', $result['text'])) {
+                    $result['success'] = false;
+                    break;
+                }
+            }
+
+            if ($result['success'] === null) {
+                $success_phrases = array(
+                    'added .* to the whitelist', 'zur whitelist hinzugefügt', 'hinzugefügt',
+                    'whitelisted', 'erfolgreich',
+                );
+
+                foreach ($success_phrases as $phrase) {
+                    if (preg_match('/' . $phrase . '/i', $result['text'])) {
+                        $result['success'] = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        return $result;
+    }
+
+    public function handle_delete_action() {
+        if (!current_user_can('manage_options')) {
+            wp_die('Keine Berechtigung.');
+        }
+
+        $id = isset($_POST['application_id']) ? absint($_POST['application_id']) : 0;
+
+        if (!$id) {
+            wp_die('Ungültige Bewerbung.');
+        }
+
+        if (!isset($_POST['mc_delete_nonce']) || !wp_verify_nonce($_POST['mc_delete_nonce'], 'mc_delete_' . $id)) {
+            wp_die('Sicherheitsprüfung fehlgeschlagen.');
+        }
+
+        if (!$this->table_exists()) {
+            wp_die('Datenbanktabelle fehlt.');
+        }
+
+        global $wpdb;
+
+        $wpdb->delete(
+            $this->table_name,
+            array('id' => $id),
+            array('%d')
+        );
+
+        wp_safe_redirect(admin_url('admin.php?page=minecraft-bewerbungen&deleted=1'));
+        exit;
+    }
+
+    public function handle_status_action() {
+        if (!current_user_can('manage_options')) {
+            wp_die('Keine Berechtigung.');
+        }
+
+        $id = isset($_POST['application_id']) ? absint($_POST['application_id']) : 0;
+        $new_status = isset($_POST['new_status']) ? sanitize_text_field(wp_unslash($_POST['new_status'])) : '';
+
+        if (!$id || !in_array($new_status, array('accepted', 'rejected'), true)) {
+            wp_die('Ungültige Aktion.');
+        }
+
+        if (!isset($_POST['mc_status_nonce']) || !wp_verify_nonce($_POST['mc_status_nonce'], 'mc_status_' . $id)) {
+            wp_die('Sicherheitsprüfung fehlgeschlagen.');
+        }
+
+        if (!$this->table_exists()) {
+            wp_die('Datenbanktabelle fehlt.');
+        }
+
+        global $wpdb;
+
+        $application = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$this->table_name} WHERE id = %d", $id));
+
+        if (!$application) {
+            wp_die('Bewerbung nicht gefunden.');
+        }
+
+        $fallback_url = admin_url('admin.php?page=minecraft-bewerbungen');
+        $redirect_url = $this->sanitize_return_url(
+            isset($_POST['return_to']) ? $_POST['return_to'] : '',
+            $fallback_url
+        );
+
+        if ($application->status !== 'pending') {
+            wp_safe_redirect($redirect_url);
+            exit;
+        }
+
+        $webhook_result = '';
+        $webhook_success = '';
+
+        if ($new_status === 'accepted') {
+            $webhook = $this->call_whitelist_webhook($application);
+            $webhook_result = $webhook['message'];
+            $webhook_success = $webhook['success'] === true
+                ? '1'
+                : ($webhook['success'] === false
+                    ? '0'
+                    : ($webhook['success'] === 'warning' ? 'w' : ''));
+        }
+
+        $current_user = wp_get_current_user();
+        $decided_by = $current_user && $current_user->exists()
+            ? (($current_user->display_name !== '' ? $current_user->display_name : $current_user->user_login) . ' (Backend)')
+            : '';
+
+        $wpdb->update(
+            $this->table_name,
+            array(
+                'status' => $new_status,
+                'webhook_result' => $webhook_result,
+                'webhook_success' => $webhook_success,
+                'decided_by' => $decided_by,
+                'decided_at' => current_time('mysql'),
+            ),
+            array('id' => $id),
+            array('%s', '%s', '%s', '%s', '%s'),
+            array('%d')
+        );
+
+        $this->send_status_email($application, $new_status);
+
+        wp_safe_redirect($redirect_url);
+        exit;
+    }
+
+    /**
+     * Entfernt einen bereits angenommenen Spieler wieder von der Whitelist
+     * (sendet whitelist/fwhitelist remove an den Root-Server) und setzt den Status auf "removed".
+     */
+    public function handle_whitelist_remove_action() {
+        if (!current_user_can('manage_options')) {
+            wp_die('Keine Berechtigung.');
+        }
+
+        $id = isset($_POST['application_id']) ? absint($_POST['application_id']) : 0;
+
+        if (!$id || !isset($_POST['mc_remove_nonce']) || !wp_verify_nonce($_POST['mc_remove_nonce'], 'mc_remove_' . $id)) {
+            wp_die('Sicherheitsprüfung fehlgeschlagen.');
+        }
+
+        if (!$this->table_exists()) {
+            wp_die('Datenbanktabelle fehlt.');
+        }
+
+        global $wpdb;
+
+        $application = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$this->table_name} WHERE id = %d", $id));
+
+        $fallback_url = admin_url('admin.php?page=minecraft-bewerbungen');
+        $redirect_url = $this->sanitize_return_url(
+            isset($_POST['return_to']) ? $_POST['return_to'] : '',
+            $fallback_url
+        );
+
+        if (!$application || $application->status !== 'accepted') {
+            wp_safe_redirect($redirect_url);
+            exit;
+        }
+
+        $webhook = $this->call_whitelist_webhook($application, 'remove');
+        $webhook_success = $webhook['success'] === true
+            ? '1'
+            : ($webhook['success'] === false
+                ? '0'
+                : ($webhook['success'] === 'warning' ? 'w' : ''));
+
+        $current_user = wp_get_current_user();
+        $decided_by = $current_user && $current_user->exists()
+            ? (($current_user->display_name !== '' ? $current_user->display_name : $current_user->user_login) . ' (Backend)')
+            : '';
+
+        $wpdb->update(
+            $this->table_name,
+            array(
+                'status' => 'removed',
+                'webhook_result' => $webhook['message'],
+                'webhook_success' => $webhook_success,
+                'decided_by' => $decided_by,
+                'decided_at' => current_time('mysql'),
+            ),
+            array('id' => $id),
+            array('%s', '%s', '%s', '%s', '%s'),
+            array('%d')
+        );
+
+        wp_safe_redirect($redirect_url);
+        exit;
+    }
+
+    /**
+     * Speichert eine interne Admin-Notiz zu einer Bewerbung (nur im Backend sichtbar,
+     * wird nie in E-Mails, Discord-Nachrichten oder dem Webhook-Payload verwendet).
+     */
+    public function handle_note_save() {
+        if (!current_user_can('manage_options')) {
+            wp_die('Keine Berechtigung.');
+        }
+
+        $id = isset($_POST['application_id']) ? absint($_POST['application_id']) : 0;
+
+        if (!$id || !isset($_POST['mc_note_nonce']) || !wp_verify_nonce($_POST['mc_note_nonce'], 'mc_note_' . $id)) {
+            wp_die('Sicherheitsprüfung fehlgeschlagen.');
+        }
+
+        if (!$this->table_exists()) {
+            wp_die('Datenbanktabelle fehlt.');
+        }
+
+        global $wpdb;
+
+        $note = isset($_POST['admin_note']) ? sanitize_textarea_field(wp_unslash($_POST['admin_note'])) : '';
+
+        $current_user = wp_get_current_user();
+        $note_author = $current_user && $current_user->exists()
+            ? (($current_user->display_name !== '' ? $current_user->display_name : $current_user->user_login) . ' (Backend)')
+            : '';
+
+        $wpdb->update(
+            $this->table_name,
+            array(
+                'admin_note' => $note,
+                'note_author' => $note_author,
+                'note_updated_at' => current_time('mysql'),
+            ),
+            array('id' => $id),
+            array('%s', '%s', '%s'),
+            array('%d')
+        );
+
+        $fallback_url = admin_url('admin.php?page=minecraft-bewerbungen&view=' . $id);
+        $redirect_url = $this->sanitize_return_url(
+            isset($_POST['return_to']) ? $_POST['return_to'] : '',
+            $fallback_url
+        );
+
+        wp_safe_redirect(add_query_arg('note_saved', '1', $redirect_url));
+        exit;
+    }
+
+    /**
+     * Erlaubt es, den Ingame-Namen einer Bewerbung nachträglich zu korrigieren
+     * (viele Bewerber vertippen sich oder tragen versehentlich einen falschen
+     * Namen ein).
+     */
+    public function handle_name_edit() {
+        if (!current_user_can('manage_options')) {
+            wp_die('Keine Berechtigung.');
+        }
+
+        $id = isset($_POST['application_id']) ? absint($_POST['application_id']) : 0;
+
+        if (!$id || !isset($_POST['mc_name_nonce']) || !wp_verify_nonce($_POST['mc_name_nonce'], 'mc_edit_name_' . $id)) {
+            wp_die('Sicherheitsprüfung fehlgeschlagen.');
+        }
+
+        if (!$this->table_exists()) {
+            wp_die('Datenbanktabelle fehlt.');
+        }
+
+        global $wpdb;
+
+        $fallback_url = admin_url('admin.php?page=minecraft-bewerbungen&view=' . $id);
+        $redirect_url = $this->sanitize_return_url(
+            isset($_POST['return_to']) ? $_POST['return_to'] : '',
+            $fallback_url
+        );
+
+        $application = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$this->table_name} WHERE id = %d", $id));
+
+        if (!$application) {
+            wp_die('Bewerbung nicht gefunden.');
+        }
+
+        $new_name = isset($_POST['minecraft_name']) ? trim(sanitize_text_field(wp_unslash($_POST['minecraft_name']))) : '';
+
+        if (!$this->valid_minecraft_name($new_name, $application->edition)) {
+            wp_safe_redirect(add_query_arg('name_error', '1', $redirect_url));
+            exit;
+        }
+
+        if ($new_name !== $application->minecraft_name) {
+            $wpdb->update(
+                $this->table_name,
+                array('minecraft_name' => $new_name),
+                array('id' => $id),
+                array('%s'),
+                array('%d')
+            );
+        }
+
+        wp_safe_redirect(add_query_arg('name_saved', '1', $redirect_url));
+        exit;
+    }
+}
+
+final class MCB_Frontend_Portal {
+    private $applications_table;
+    private $settings_option = 'mc_bewerbungen_safe_settings';
+    private $page_option = 'mcb_frontend_portal_page_id';
+
+    public function __construct() {
+        global $wpdb;
+        $this->applications_table = $wpdb->prefix . 'minecraft_applications';
+
+        register_activation_hook(__FILE__, array($this, 'activate'));
+        add_shortcode('minecraft_bewerbungen_portal', array($this, 'render_portal'));
+        add_shortcode('mcb_geschuetzt', array($this, 'render_gate'));
+        add_action('template_redirect', array($this, 'handle_request'), 1);
+    }
+
+    public function activate() {
+        global $wpdb;
+        require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+
+        $page_id = (int) get_option($this->page_option, 0);
+        if (!$page_id || get_post_status($page_id) === false) {
+            $page = get_page_by_path('bewerbungen-admin');
+            if ($page) {
+                $page_id = (int) $page->ID;
+                if (strpos((string) $page->post_content, '[minecraft_bewerbungen_portal]') === false) {
+                    wp_update_post(array('ID' => $page_id, 'post_content' => '[minecraft_bewerbungen_portal]'));
+                }
+            } else {
+                $page_id = wp_insert_post(array(
+                    'post_title' => 'Bewerbungen Admin',
+                    'post_name' => 'bewerbungen-admin',
+                    'post_content' => '[minecraft_bewerbungen_portal]',
+                    'post_status' => 'publish',
+                    'post_type' => 'page',
+                ));
+            }
+            if (!is_wp_error($page_id) && $page_id) update_option($this->page_option, (int) $page_id);
+        }
+
+        $this->ensure_decision_columns();
+    }
+
+    private function portal_url($args = array()) {
+        $id = (int) get_option($this->page_option, 0);
+        $url = $id ? get_permalink($id) : home_url('/bewerbungen-admin/');
+        return $args ? add_query_arg($args, $url) : $url;
+    }
+
+    private function table_exists($table) {
+        global $wpdb;
+        return $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $table)) === $table;
+    }
+
+    /**
+     * Ergänzt die (vom Haupt-Plugin verwaltete) Bewerbungstabelle um die Spalten
+     * "decided_by"/"decided_at" (wer eine Bewerbung angenommen/abgelehnt/entfernt hat)
+     * sowie "note_author"/"note_updated_at" (wer die interne Notiz zuletzt geschrieben
+     * bzw. bearbeitet hat), falls diese noch nicht existieren.
+     */
+    private function ensure_decision_columns() {
+        global $wpdb;
+        static $checked = false;
+        if ($checked) return;
+        $checked = true;
+        if (!$this->table_exists($this->applications_table)) return;
+        $existing = $wpdb->get_col("SHOW COLUMNS FROM {$this->applications_table}", 0);
+        if (!in_array('decided_by', $existing, true)) {
+            $wpdb->query("ALTER TABLE {$this->applications_table} ADD COLUMN decided_by varchar(100) NOT NULL DEFAULT ''");
+        }
+        if (!in_array('decided_at', $existing, true)) {
+            $wpdb->query("ALTER TABLE {$this->applications_table} ADD COLUMN decided_at datetime DEFAULT NULL");
+        }
+        if (!in_array('note_author', $existing, true)) {
+            $wpdb->query("ALTER TABLE {$this->applications_table} ADD COLUMN note_author varchar(100) NOT NULL DEFAULT ''");
+        }
+        if (!in_array('note_updated_at', $existing, true)) {
+            $wpdb->query("ALTER TABLE {$this->applications_table} ADD COLUMN note_updated_at datetime DEFAULT NULL");
+        }
+    }
+
+    /**
+     * Anmeldung/Sessions werden nicht mehr von diesem Plugin verwaltet, sondern
+     * zentral vom Plugin "NBO Admin Panel". Dieses schützt bereits die WordPress-Seite,
+     * auf der dieser Shortcode liegt (eigener Login, eigenes Session-Cookie, Einmal-Token
+     * beim Einstieg über eine Kachel) und verwaltet dieselbe Konten-Tabelle
+     * (wp_mcb_portal_users). Bis der Besucher hier ankommt, ist er also bereits
+     * authentifiziert - eine eigene Passwortabfrage im Shortcode wäre doppelt und
+     * entfällt deshalb komplett. Ist das NBO Admin Panel nicht aktiv, gibt es
+     * hier bewusst keinen eigenen Login-Fallback mehr.
+     */
+    private function current_user() {
+        if (!class_exists('Nbo_Admin_Panel_Auth')) return null;
+        $user = Nbo_Admin_Panel_Auth::get_current_user();
+        return $user ?: null;
+    }
+
+    private function require_nonce($action) {
+        $nonce = isset($_POST['mcb_nonce']) ? sanitize_text_field(wp_unslash($_POST['mcb_nonce'])) : '';
+        if (!$nonce || !wp_verify_nonce($nonce, $action)) wp_die('Sicherheitsprüfung fehlgeschlagen. Bitte Seite neu laden.', 403);
+    }
+
+    private function redirect($args = array()) {
+        wp_safe_redirect($this->portal_url($args));
+        exit;
+    }
+
+    private function valid_minecraft_name($name, $edition) {
+        $name = trim($name);
+        if ($edition === 'bedrock') {
+            return preg_match('/^[a-zA-Z0-9_\. ]{3,32}$/', $name) === 1;
+        }
+        return preg_match('/^[a-zA-Z0-9_]{3,16}$/', $name) === 1;
+    }
+
+    public function handle_request() {
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST' || empty($_POST['mcb_action'])) return;
+        $action = sanitize_key(wp_unslash($_POST['mcb_action']));
+        global $wpdb;
+
+        $user = $this->current_user();
+        if (!$user) $this->redirect(array('mcb_error'=>'session'));
+        $this->ensure_decision_columns();
+
+        $id = absint($_POST['application_id'] ?? 0);
+        if (in_array($action, array('accept','reject','remove','note','delete','edit_name'), true)) {
+            $this->require_nonce('mcb_' . $action . '_' . $id);
+            $app = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$this->applications_table} WHERE id=%d", $id));
+            if (!$app) $this->redirect(array('mcb_error'=>'not_found'));
+
+            if ($action === 'edit_name') {
+                $new_name = trim(sanitize_text_field(wp_unslash($_POST['minecraft_name'] ?? '')));
+                if (!$this->valid_minecraft_name($new_name, $app->edition)) {
+                    $this->redirect(array('view'=>$id,'mcb_error'=>'invalid_name'));
+                }
+                if ($new_name !== $app->minecraft_name) {
+                    $wpdb->update($this->applications_table, array('minecraft_name'=>$new_name), array('id'=>$id), array('%s'), array('%d'));
+                }
+                $this->redirect(array('view'=>$id,'mcb_notice'=>'name'));
+            }
+
+            if ($action === 'note') {
+                $note = sanitize_textarea_field(wp_unslash($_POST['admin_note'] ?? ''));
+                $wpdb->update($this->applications_table, array(
+                    'admin_note'=>$note, 'note_author'=>$user->display_name, 'note_updated_at'=>current_time('mysql'),
+                ), array('id'=>$id), array('%s','%s','%s'), array('%d'));
+                $this->redirect(array('view'=>$id,'mcb_notice'=>'note'));
+            }
+            if ($action === 'delete') {
+                if ($user->role !== 'admin') $this->redirect(array('mcb_error'=>'permission'));
+                $wpdb->delete($this->applications_table, array('id'=>$id), array('%d'));
+                $this->redirect(array('mcb_notice'=>'deleted'));
+            }
+            if ($action === 'accept' || $action === 'reject') {
+                $status = $action === 'accept' ? 'accepted' : 'rejected';
+                $reject_note = '';
+                if ($action === 'reject') {
+                    $reject_note = trim(sanitize_textarea_field(wp_unslash($_POST['reject_note'] ?? '')));
+                    if ($reject_note === '') $this->redirect(array('view'=>$id,'mcb_error'=>'reject_note_required'));
+                }
+                $webhook = array('success'=>'','result'=>'');
+                if ($status === 'accepted') $webhook = $this->send_whitelist($app, 'add');
+                $update = array(
+                    'status'=>$status, 'webhook_success'=>$webhook['success'], 'webhook_result'=>$webhook['result'],
+                    'decided_by'=>$user->display_name, 'decided_at'=>current_time('mysql')
+                );
+                $formats = array('%s','%s','%s','%s','%s');
+                if ($action === 'reject') {
+                    $update['admin_note'] = $reject_note;
+                    $update['note_author'] = $user->display_name;
+                    $update['note_updated_at'] = current_time('mysql');
+                    $formats[] = '%s'; $formats[] = '%s'; $formats[] = '%s';
+                }
+                $wpdb->update($this->applications_table, $update, array('id'=>$id), $formats, array('%d'));
+                $this->send_status_email($app, $status);
+                $this->redirect(array('view'=>$id,'mcb_notice'=>$status));
+            }
+            if ($action === 'remove') {
+                $webhook = $this->send_whitelist($app, 'remove');
+                $wpdb->update($this->applications_table, array(
+                    'status'=>'removed', 'webhook_success'=>$webhook['success'], 'webhook_result'=>$webhook['result'],
+                    'decided_by'=>$user->display_name, 'decided_at'=>current_time('mysql')
+                ), array('id'=>$id), array('%s','%s','%s','%s','%s'), array('%d'));
+                $this->redirect(array('view'=>$id,'mcb_notice'=>'removed'));
+            }
+        }
+
+        // Konten anlegen/ändern/löschen und Passwörter setzen ist jetzt Sache des
+        // Plugins "NBO Admin Panel" (zentrale Mitgliederverwaltung auf derselben
+        // Konten-Tabelle) und wird hier bewusst nicht mehr angeboten.
+    }
+
+    private function settings() {
+        return wp_parse_args(get_option($this->settings_option, array()), array(
+            'accepted_subject'=>'Deine Bewerbung wurde angenommen',
+            'accepted_message'=>"Hallo {minecraft_name},\n\ndeine Bewerbung wurde angenommen.\n\nDein Serverteam",
+            'rejected_subject'=>'Deine Bewerbung wurde abgelehnt',
+            'rejected_message'=>"Hallo {minecraft_name},\n\ndeine Bewerbung wurde abgelehnt.\n\nDein Serverteam",
+            'from_name'=>'','from_email'=>'','webhook_url'=>'','webhook_secret'=>'',
+            'webhook_success_text'=>'','webhook_failed_text'=>'','webhook_warning_text'=>''
+        ));
+    }
+
+    private function send_status_email($app, $status) {
+        if (empty($app->email) || !is_email($app->email)) return;
+        $s = $this->settings();
+        $subject = $status === 'accepted' ? $s['accepted_subject'] : $s['rejected_subject'];
+        $message = $status === 'accepted' ? $s['accepted_message'] : $s['rejected_message'];
+        $replace = array('{minecraft_name}'=>$app->minecraft_name,'{real_name}'=>$app->real_name,'{discord_name}'=>$app->discord_name,'{edition}'=>$app->edition === 'bedrock' ? 'Bedrock' : 'Java');
+        $headers = array('Content-Type: text/plain; charset=UTF-8');
+        if (!empty($s['from_email']) && is_email($s['from_email'])) $headers[] = 'From: ' . sanitize_text_field($s['from_name'] ?: get_bloginfo('name')) . ' <' . sanitize_email($s['from_email']) . '>';
+        wp_mail($app->email, strtr($subject,$replace), strtr($message,$replace), $headers);
+    }
+
+    private function webhook_command($app, $action = 'add') {
+        $verb = $app->edition === 'bedrock' ? 'fwhitelist' : 'whitelist';
+        return $verb . ' ' . $action . ' ' . $app->minecraft_name;
+    }
+
+    /**
+     * Wertet die Rohantwort des Whitelist-Webhooks aus und liefert ein sauberes Ergebnis
+     * (success: true/false/null, text: saubere Kurzmeldung), statt die rohe JSON-Antwort
+     * unverändert anzuzeigen. Spiegelt die Logik aus dem Haupt-Plugin.
+     */
+    private function interpret_webhook_response($raw_body) {
+        $result = array('success' => null, 'text' => null);
+        if ($raw_body === '') return $result;
+
+        $decoded = json_decode($raw_body, true);
+
+        if (is_array($decoded)) {
+            if (array_key_exists('success', $decoded)) {
+                $result['success'] = (bool) $decoded['success'];
+            } elseif (array_key_exists('ok', $decoded)) {
+                $result['success'] = (bool) $decoded['ok'];
+            } elseif (isset($decoded['status']) && is_string($decoded['status'])) {
+                $status = strtolower($decoded['status']);
+                if (in_array($status, array('ok', 'success', 'done', 'whitelisted'), true)) {
+                    $result['success'] = true;
+                } elseif (in_array($status, array('failed', 'error', 'fail'), true)) {
+                    $result['success'] = false;
+                }
+            }
+
+            foreach (array('message', 'output', 'error', 'reason') as $key) {
+                if (isset($decoded[$key]) && is_string($decoded[$key]) && trim($decoded[$key]) !== '') {
+                    $result['text'] = trim($decoded[$key]);
+                    break;
+                }
+            }
+
+            if ($result['text'] !== null) return $result;
+        }
+
+        $clean = trim(wp_strip_all_tags($raw_body));
+        $result['text'] = $clean !== '' ? $clean : null;
+        return $result;
+    }
+
+    private function send_whitelist($app, $action) {
+        $s = $this->settings();
+        if (empty($s['webhook_url'])) return array('success'=>'','result'=>'Kein Webhook eingerichtet.');
+        $command = $this->webhook_command($app, $action);
+        $response = wp_remote_post($s['webhook_url'], array('timeout'=>15,'headers'=>array('Content-Type'=>'application/json'),'body'=>wp_json_encode(array(
+            'secret'=>$s['webhook_secret'],'action'=>$action,'command'=>$command,'minecraft_name'=>$app->minecraft_name,
+            'real_name'=>$app->real_name,'discord_name'=>$app->discord_name,'edition'=>$app->edition
+        ))));
+
+        if (is_wp_error($response)) {
+            return array('success'=>'0','result'=>'Verbindungsfehler: ' . $response->get_error_message());
+        }
+
+        $code = (int) wp_remote_retrieve_response_code($response);
+        $raw_body = trim((string) wp_remote_retrieve_body($response));
+        $interpreted = $this->interpret_webhook_response($raw_body);
+        $text = $interpreted['text'] !== null ? $interpreted['text'] : '';
+
+        if (($code < 200 || $code >= 300) && $interpreted['success'] !== true) {
+            return array('success'=>'0','result'=>$text !== '' ? $text : ('HTTP ' . $code));
+        }
+
+        if ($interpreted['success'] === true) {
+            return array('success'=>'1','result'=>$text !== '' ? $text : 'Erfolgreich ausgeführt.');
+        }
+
+        if ($interpreted['success'] === false) {
+            return array('success'=>'0','result'=>$text !== '' ? $text : 'Fehler laut Server-Antwort.');
+        }
+
+        return array('success'=>'w','result'=>$text !== '' ? $text : 'Antwort nicht eindeutig.');
+    }
+
+    /**
+     * Baut die Whitelist/Webhook-Anzeige (Befehl + farbiges Badge + Kurzmeldung)
+     * für die Detailansicht, statt die Rohantwort unverändert auszugeben.
+     */
+    private function render_webhook_status($app) {
+        $attempted = in_array($app->status, array('accepted', 'removed'), true);
+        $display_action = $app->status === 'removed' ? 'remove' : 'add';
+        $command = $this->webhook_command($app, $display_action);
+
+        $html = '<p class="mcb-muted" style="margin:0 0 6px;">Befehl: <code>' . esc_html($command) . '</code></p>';
+
+        if (!$attempted) {
+            return $html . '<p class="mcb-muted">Wird erst bei „Annehmen" gesendet</p>';
+        }
+
+        $success = isset($app->webhook_success) ? $app->webhook_success : '';
+        $badge_class = '';
+        $badge_text = '– Kein Webhook';
+
+        if ($success === '1') {
+            $badge_class = 'ok';
+            $badge_text = '✅ Erfolgreich';
+        } elseif ($success === '0') {
+            $badge_class = 'fail';
+            $badge_text = '❌ Fehlgeschlagen';
+        } elseif ($success === 'w') {
+            $badge_class = 'warn';
+            $badge_text = '⚠️ Prüfen';
+        }
+
+        $html .= '<p><span class="mcb-badge ' . esc_attr($badge_class) . '">' . esc_html($badge_text) . '</span></p>';
+
+        $raw_result = isset($app->webhook_result) ? trim((string) $app->webhook_result) : '';
+        $s = $this->settings();
+
+        $override = '';
+        if ($success === '1' && $s['webhook_success_text'] !== '') {
+            $override = $s['webhook_success_text'];
+        } elseif ($success === '0' && $s['webhook_failed_text'] !== '') {
+            $override = $s['webhook_failed_text'];
+        } elseif ($success === 'w' && $s['webhook_warning_text'] !== '') {
+            $override = $s['webhook_warning_text'];
+        }
+
+        $result_text = $override !== '' ? $override : $raw_result;
+
+        if ($result_text !== '') {
+            $tooltip = $raw_result !== '' ? $raw_result : $result_text;
+            $html .= '<p style="white-space:normal;word-break:break-word;" title="' . esc_attr($tooltip) . '">' . esc_html($result_text) . '</p>';
+        }
+
+        return $html;
+    }
+
+    private function esc_status($status) {
+        $map = array('pending'=>'Ausstehend','accepted'=>'Angenommen','rejected'=>'Abgelehnt','removed'=>'Von Whitelist entfernt');
+        return $map[$status] ?? 'Ausstehend';
+    }
+
+    /**
+     * Kurzvorschau der internen Notiz für die Übersichtstabelle (mit vollem Text als Tooltip).
+     */
+    private function note_preview_html($note, $author = '', $updated_at = '') {
+        $note = trim((string) $note);
+        if ($note === '') return '<span class="mcb-muted">–</span>';
+        $short = mb_substr($note, 0, 30);
+        if (mb_strlen($note) > 30) $short .= '…';
+        $tooltip = $note;
+        if ($author !== '') {
+            $tooltip .= "\n– " . $author;
+            if ($updated_at !== '') $tooltip .= ' (' . $updated_at . ')';
+        }
+        return '<span title="'.esc_attr($tooltip).'" style="cursor:help;">📝 '.esc_html($short).'</span>';
+    }
+
+    private function notice() {
+        $n = sanitize_key($_GET['mcb_notice'] ?? ''); $e = sanitize_key($_GET['mcb_error'] ?? '');
+        $ok = array('note'=>'Notiz gespeichert.','name'=>'Ingame-Name gespeichert.','accepted'=>'Bewerbung angenommen.','rejected'=>'Bewerbung abgelehnt.','removed'=>'Spieler von der Whitelist entfernt.','deleted'=>'Bewerbung gelöscht.');
+        $bad = array('session'=>'Bitte über das Admin-Panel einloggen.','not_found'=>'Bewerbung nicht gefunden.','permission'=>'Keine Berechtigung.','reject_note_required'=>'Bitte vor dem Ablehnen eine Notiz/Begründung eingeben.','invalid_name'=>'Ungültiger Ingame-Name (Zeichen/Länge prüfen).');
+        if ($n && isset($ok[$n])) return '<div class="mcb-notice">'.esc_html($ok[$n]).'</div>';
+        if ($e && isset($bad[$e])) return '<div class="mcb-notice mcb-error">'.esc_html($bad[$e]).'</div>';
+        return '';
+    }
+
+    private function styles() {
+        return '<style>.mcbp,.mcbp *{box-sizing:border-box}.mcbp{max-width:1180px;margin:35px auto;padding:0 18px;font-family:inherit;color:#17211a}.mcbp h1,.mcbp h2,.mcbp h3,.mcbp h4{text-transform:none}.mcb-card{background:#fff;border:1px solid #d8e0da;border-radius:18px;padding:26px;box-shadow:0 16px 45px rgba(22,45,28,.1)}.mcb-login{max-width:480px;margin:60px auto}.mcb-title{margin:0 0 8px}.mcb-muted{color:#657168}.mcb-field{margin:15px 0}.mcb-field label{display:block;font-weight:700;margin-bottom:7px}.mcb-field input,.mcb-field textarea,.mcb-field select,.mcb-search input{width:100%;padding:12px 13px;border:1px solid #bac8bd;border-radius:10px;background:#fff;color:#17211a;font-size:16px}.mcb-btn{display:inline-block;border:0;border-radius:10px;padding:11px 16px;background:#277a3d;color:#fff!important;font-weight:700;cursor:pointer;text-decoration:none}.mcb-btn.secondary{background:#edf2ee;color:#243229!important}.mcb-btn.danger{background:#a52b2b}.mcb-top{display:flex;justify-content:space-between;align-items:center;gap:15px;margin-bottom:20px}.mcb-nav,.mcb-actions{display:flex;gap:8px;flex-wrap:wrap}.mcb-actions form{margin:0}.mcb-notice{padding:13px 15px;margin-bottom:16px;border-radius:10px;background:#e2f5e6;border:1px solid #72b27e}.mcb-error{background:#fde4e4;border-color:#d98787}.mcb-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:18px 0}.mcb-stat,.mcb-box{padding:18px;border:1px solid #dbe4dd;border-radius:13px;background:#f8faf8}.mcb-stat{display:block;text-decoration:none;color:inherit;cursor:pointer;transition:border-color .15s,background .15s}.mcb-stat:hover{border-color:#9dbba5}.mcb-stat.active{border-color:#277a3d;background:#e2f5e6}.mcb-table{width:100%;border-collapse:collapse}.mcb-table th,.mcb-table td{text-align:left;padding:12px;border-bottom:1px solid #e4e9e5;vertical-align:top}.mcb-detail{display:grid;grid-template-columns:2fr 1fr;gap:18px}.mcb-reason{white-space:pre-wrap;background:#fff;padding:14px;border-radius:9px;border:1px solid #e1e7e2}.mcb-badge{display:inline-block;padding:4px 9px;border-radius:20px;background:#eaf1eb}.mcb-badge.ok{background:#e2f5e6;color:#1c5e2b;border:1px solid #72b27e}.mcb-badge.fail{background:#fde4e4;color:#7a2020;border:1px solid #d98787}.mcb-badge.warn{background:#fbead0;color:#7a5b00;border:1px solid #e0b357}.mcb-search{display:flex;gap:8px;margin:15px 0}.mcb-search input{flex:1}.mcb-inline{display:grid;grid-template-columns:1fr 1fr 1fr 1fr auto;gap:8px;align-items:end}@media(max-width:780px){.mcb-top,.mcb-search{align-items:stretch;flex-direction:column}.mcb-grid,.mcb-detail,.mcb-inline{grid-template-columns:1fr}.mcb-table thead{display:none}.mcb-table,.mcb-table tbody,.mcb-table tr,.mcb-table td{display:block;width:100%}.mcb-table tr{border:1px solid #dbe4dd;border-radius:12px;margin-bottom:14px;padding:8px}.mcb-table td{border:0}.mcb-table td:before{content:attr(data-label);display:block;font-size:11px;text-transform:uppercase;color:#718077;margin-bottom:3px}}</style>';
+    }
+
+    public function render_portal() {
+        global $wpdb;
+        ob_start(); echo $this->styles(); echo '<div class="mcbp">'; echo $this->notice();
+
+        $user = $this->current_user();
+        if (!$user) {
+            echo '<div class="mcb-card mcb-login"><h1 class="mcb-title">Zugang eingeschränkt</h1><p class="mcb-muted">Bitte über das Admin-Panel einloggen, um die Bewerbungsverwaltung zu öffnen.</p></div></div>'; return ob_get_clean();
+        }
+        echo '<div class="mcb-top"><div><h1 class="mcb-title">Bewerbungen</h1><div class="mcb-muted">Angemeldet als '.esc_html($user->display_name).' · '.esc_html($user->role === 'admin' ? 'Administrator' : 'Moderator').'</div></div><div class="mcb-nav"><a class="mcb-btn secondary" href="'.esc_url($this->portal_url()).'">Übersicht</a></div></div>';
+
+        if (!$this->table_exists($this->applications_table)) { echo '<div class="mcb-card"><h2>Bewerbungstabelle nicht gefunden</h2><p>Das ursprüngliche Plugin „Minecraft Bewerbungen“ muss installiert und mindestens einmal aktiviert sein.</p></div></div>'; return ob_get_clean(); }
+        $this->ensure_decision_columns();
+
+        $view = absint($_GET['view'] ?? 0);
+        if ($view) {
+            $app = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$this->applications_table} WHERE id=%d",$view));
+            if (!$app) { echo '<div class="mcb-card">Bewerbung nicht gefunden.</div></div>'; return ob_get_clean(); }
+            echo '<div class="mcb-detail"><div><div class="mcb-card"><a href="'.esc_url($this->portal_url()).'">← Zurück</a><div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;"><h2 id="mcb-name-display" style="text-transform:none;margin:14px 0 0;">'.esc_html($app->minecraft_name).'</h2><button type="button" class="mcb-btn secondary" style="padding:4px 10px;font-size:13px;" onclick="document.getElementById(\'mcb-name-display\').style.display=\'none\';this.style.display=\'none\';document.getElementById(\'mcb-name-edit-form\').style.display=\'flex\';document.getElementById(\'mcb-name-edit-input\').focus();">✏️ Namen korrigieren</button></div><form id="mcb-name-edit-form" method="post" style="display:none;gap:8px;align-items:center;margin:8px 0 4px;">';
+            wp_nonce_field('mcb_edit_name_'.$app->id,'mcb_nonce');
+            echo '<input type="hidden" name="mcb_action" value="edit_name"><input type="hidden" name="application_id" value="'.esc_attr($app->id).'"><input id="mcb-name-edit-input" type="text" name="minecraft_name" value="'.esc_attr($app->minecraft_name).'" style="width:auto;" required><button class="mcb-btn">Speichern</button></form><p><span class="mcb-badge">'.esc_html($this->esc_status($app->status)).'</span></p><div class="mcb-box"><p><strong>Echter Name:</strong> '.esc_html($app->real_name ?: '–').'</p><p><strong>Discord:</strong> '.esc_html($app->discord_name ?: '–').'</p><p><strong>Edition:</strong> '.esc_html($app->edition === 'bedrock'?'Bedrock':'Java').'</p><p><strong>Alter:</strong> '.esc_html($app->age).'</p><p><strong>E-Mail:</strong> '.esc_html($app->email ?: '–').'</p><p><strong>Datum:</strong> '.esc_html($app->created_at).'</p>'.(!empty($app->decided_by) ? '<p><strong>Entschieden von:</strong> '.esc_html($app->decided_by).' am '.esc_html($app->decided_at).'</p>' : '').'</div><h3>Begründung</h3><div class="mcb-reason">'.nl2br(esc_html($app->reason)).'</div></div><div class="mcb-card"><h3>Interne Notiz</h3>'.(!empty($app->note_author) ? '<p class="mcb-muted">Zuletzt bearbeitet von <strong>'.esc_html($app->note_author).'</strong>'.(!empty($app->note_updated_at) ? ' am '.esc_html($app->note_updated_at) : '').'.</p>' : '').'<form method="post">'; wp_nonce_field('mcb_note_'.$app->id,'mcb_nonce'); echo '<input type="hidden" name="mcb_action" value="note"><input type="hidden" name="application_id" value="'.esc_attr($app->id).'"><div class="mcb-field"><textarea name="admin_note" rows="7">'.esc_textarea($app->admin_note).'</textarea></div><button class="mcb-btn">Notiz speichern</button></form></div></div><aside><div class="mcb-card"><h3>Aktionen</h3><div class="mcb-actions">';
+            if ($app->status === 'pending') {
+                $this->action_form('accept',$app->id,'Annehmen + E-Mail','mcb-btn');
+                echo '<form method="post" style="width:100%;margin-top:8px;">'; wp_nonce_field('mcb_reject_'.$app->id,'mcb_nonce'); echo '<input type="hidden" name="mcb_action" value="reject"><input type="hidden" name="application_id" value="'.esc_attr($app->id).'"><div class="mcb-field"><label>Ablehnungsgrund (Pflichtfeld, wird als interne Notiz gespeichert)</label><textarea name="reject_note" rows="3" required placeholder="Warum wird abgelehnt?"></textarea></div><button class="mcb-btn secondary">Ablehnen + E-Mail</button></form>';
+            }
+            if ($app->status === 'accepted') $this->action_form('remove',$app->id,'Von Whitelist entfernen','mcb-btn secondary');
+            if ($user->role === 'admin') $this->action_form('delete',$app->id,'Dauerhaft löschen','mcb-btn danger',true);
+            echo '</div><hr><p><strong>Webhook</strong></p>'.$this->render_webhook_status($app).'</div></aside></div></div>'; return ob_get_clean();
+        }
+
+        $search = sanitize_text_field(wp_unslash($_GET['mcb_s'] ?? ''));
+        $status_filter = sanitize_key(wp_unslash($_GET['mcb_status'] ?? ''));
+        if (!in_array($status_filter, array('pending','accepted','rejected'), true)) $status_filter = '';
+
+        $where = array(); $params = array();
+        if ($search !== '') {
+            $like = '%'.$wpdb->esc_like($search).'%';
+            $where[] = '(minecraft_name LIKE %s OR real_name LIKE %s OR discord_name LIKE %s OR email LIKE %s OR admin_note LIKE %s)';
+            array_push($params, $like, $like, $like, $like, $like);
+        }
+        if ($status_filter !== '') { $where[] = 'status = %s'; $params[] = $status_filter; }
+        $sql = "SELECT * FROM {$this->applications_table}" . ($where ? ' WHERE ' . implode(' AND ', $where) : '') . ' ORDER BY created_at DESC';
+        $rows = $params ? $wpdb->get_results($wpdb->prepare($sql, ...$params)) : $wpdb->get_results($sql);
+
+        $counts=$wpdb->get_results("SELECT status,COUNT(*) amount FROM {$this->applications_table} GROUP BY status",OBJECT_K); $count=function($s)use($counts){return isset($counts[$s])?(int)$counts[$s]->amount:0;};
+        echo '<div class="mcb-grid">';
+        foreach (array('pending'=>'Ausstehend','accepted'=>'Angenommen','rejected'=>'Abgelehnt') as $st=>$label) {
+            $active = $status_filter === $st;
+            $url = $active ? $this->portal_url() : $this->portal_url(array('mcb_status'=>$st));
+            echo '<a class="mcb-stat'.($active?' active':'').'" href="'.esc_url($url).'"><strong>'.$count($st).'</strong><br>'.$label.'</a>';
+        }
+        echo '</div><div class="mcb-card"><form method="get" class="mcb-search"><input type="hidden" name="mcb_status" value="'.esc_attr($status_filter).'"><input name="mcb_s" value="'.esc_attr($search).'" placeholder="Bewerbungen durchsuchen"><button class="mcb-btn">Suchen</button></form>';
+        if ($status_filter !== '') echo '<p class="mcb-muted">Gefiltert nach: <strong>'.esc_html($this->esc_status($status_filter)).'</strong> · <a href="'.esc_url($this->portal_url(array('mcb_s'=>$search))).'">Filter zurücksetzen</a></p>';
+        echo '<table class="mcb-table"><thead><tr><th>Minecraft</th><th>Name</th><th>Status</th><th>Notiz</th><th>Bearbeitet von</th><th>Datum</th><th></th></tr></thead><tbody>';
+        if (!$rows) echo '<tr><td colspan="7">Keine Bewerbungen gefunden.</td></tr>';
+        foreach ($rows as $r) echo '<tr><td data-label="Minecraft"><strong>'.esc_html($r->minecraft_name).'</strong></td><td data-label="Name">'.esc_html($r->real_name ?: '–').'</td><td data-label="Status">'.esc_html($this->esc_status($r->status)).'</td><td data-label="Notiz">'.$this->note_preview_html($r->admin_note, $r->note_author ?? '', $r->note_updated_at ?? '').'</td><td data-label="Bearbeitet von">'.(!empty($r->decided_by) ? esc_html($r->decided_by) : '<span class="mcb-muted">–</span>').'</td><td data-label="Datum">'.esc_html($r->created_at).'</td><td><a class="mcb-btn secondary" href="'.esc_url($this->portal_url(array('view'=>$r->id))).'">Öffnen</a></td></tr>';
+        echo '</tbody></table></div></div>'; return ob_get_clean();
+    }
+
+    /**
+     * Shortcode [mcb_geschuetzt]...[/mcb_geschuetzt]: blendet beliebigen Seiteninhalt
+     * nur für Besucher ein, die über das Plugin "NBO Admin Panel" eingeloggt sind
+     * (siehe current_user()). Eine eigene Login-Abfrage gibt es hier bewusst nicht
+     * mehr - Anmeldung und Sessions sind vollständig Sache des Admin Panels.
+     */
+    public function render_gate($atts, $content = null) {
+        ob_start();
+        echo $this->styles();
+        echo '<div class="mcbp">';
+        echo $this->notice();
+
+        $user = $this->current_user();
+
+        if (!$user) {
+            echo '<div class="mcb-card mcb-login"><h1 class="mcb-title">Zugang eingeschränkt</h1><p class="mcb-muted">Bitte über das Admin-Panel einloggen, um diesen Inhalt zu sehen.</p></div>';
+            echo '</div>';
+            return ob_get_clean();
+        }
+
+        echo '<div class="mcb-top"><div class="mcb-muted">Angemeldet als ' . esc_html($user->display_name) . '</div></div>';
+        echo do_shortcode((string) $content);
+        echo '</div>';
+
+        return ob_get_clean();
+    }
+
+    private function action_form($action,$id,$label,$class,$confirm=false) {
+        echo '<form method="post"'.($confirm?' onsubmit="return confirm(\'Wirklich dauerhaft löschen?\')"':'').'>';
+        wp_nonce_field('mcb_'.$action.'_'.$id,'mcb_nonce');
+        echo '<input type="hidden" name="mcb_action" value="'.esc_attr($action).'"><input type="hidden" name="application_id" value="'.esc_attr($id).'"><button class="'.esc_attr($class).'">'.esc_html($label).'</button></form>';
+    }
+}
+
+new MC_Bewerbungen_Safe_Plugin();
+new MCB_Frontend_Portal();
