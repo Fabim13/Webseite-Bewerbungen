@@ -2,7 +2,7 @@
 /*
 Plugin Name: Minecraft Bewerbungen
 Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
-Version: 3.9.0
+Version: 3.9.1
 Author: Serverteam
 Requires at least: 5.8
 Requires PHP: 7.2
@@ -101,7 +101,7 @@ final class MCB_Whitelist_Support {
             }
 
             if ($result['text'] !== null) {
-                return $result;
+                return self::clarify_not_found($result);
             }
         }
 
@@ -110,17 +110,12 @@ final class MCB_Whitelist_Support {
         $result['text'] = $clean !== '' ? $clean : null;
 
         if ($result['success'] === null && $result['text'] !== null) {
-            $failure_phrases = array(
-                'unknown player', 'unbekannter spieler', 'does not exist', 'existiert nicht',
-                'not found', 'nicht gefunden', 'no such player', 'kein spieler gefunden',
-                'invalid player', 'ungültiger spieler', 'error', 'fehler', 'failed', 'fehlgeschlagen',
-                "couldn't find", 'could not find', "can't find", 'cannot find', 'can not find',
-                'unable to find', 'no such profile', 'no profile', 'profile not found',
-                'kein profil gefunden', 'konnte nicht gefunden werden',
+            $generic_failure_phrases = array(
+                'error', 'fehler', 'failed', 'fehlgeschlagen',
                 'kein eindeutiger erfolg', 'no clear success', 'no definitive success',
             );
 
-            foreach ($failure_phrases as $phrase) {
+            foreach (array_merge(self::not_found_phrases(), $generic_failure_phrases) as $phrase) {
                 if (preg_match('/\b' . preg_quote($phrase, '/') . '\b/i', $result['text'])) {
                     $result['success'] = false;
                     break;
@@ -140,6 +135,45 @@ final class MCB_Whitelist_Support {
                         break;
                     }
                 }
+            }
+        }
+
+        return self::clarify_not_found($result);
+    }
+
+    /**
+     * Formulierungen, die eindeutig bedeuten "dieser Spielername existiert nicht"
+     * (im Gegensatz zu generischen Fehlern wie Verbindungsproblemen). Wird sowohl
+     * zur Fehler-Erkennung als auch für die Klartext-Meldung in
+     * clarify_not_found() genutzt.
+     */
+    private static function not_found_phrases() {
+        return array(
+            'unknown player', 'unbekannter spieler', 'does not exist', 'existiert nicht',
+            'not found', 'nicht gefunden', 'no such player', 'kein spieler gefunden',
+            'invalid player', 'ungültiger spieler',
+            "couldn't find", 'could not find', "can't find", 'cannot find', 'can not find',
+            'unable to find', 'no such profile', 'no profile', 'profile not found',
+            'kein profil gefunden', 'konnte nicht gefunden werden',
+        );
+    }
+
+    /**
+     * Ersetzt bei einem eindeutig als "Spieler existiert nicht" erkannten Fehler
+     * (z. B. "Couldn't find profile with name: X" bei Java) die rohe
+     * Server-Antwort durch eine klare, verständliche Meldung - die ursprüngliche
+     * Antwort bleibt als Zusatzinfo dabei, damit bei der Fehlersuche nichts
+     * verloren geht.
+     */
+    private static function clarify_not_found($result) {
+        if ($result['success'] !== false || $result['text'] === null) {
+            return $result;
+        }
+
+        foreach (self::not_found_phrases() as $phrase) {
+            if (preg_match('/\b' . preg_quote($phrase, '/') . '\b/i', $result['text'])) {
+                $result['text'] = 'Ungültiger Minecraft-Name (Spieler nicht gefunden). Serverantwort: "' . $result['text'] . '"';
+                break;
             }
         }
 
