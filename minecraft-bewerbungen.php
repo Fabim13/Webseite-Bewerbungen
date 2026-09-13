@@ -2,7 +2,7 @@
 /*
 Plugin Name: Minecraft Bewerbungen
 Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
-Version: 3.11.0
+Version: 3.12.0
 Author: Serverteam
 Requires at least: 5.8
 Requires PHP: 7.2
@@ -47,6 +47,7 @@ final class MCB_Whitelist_Support {
             'webhook_failed_text' => '',
             'webhook_warning_text' => '',
             'whitelist_json_path' => '',
+            'server_log_path' => '',
             'whitelist_autocheck_enabled' => '1',
             'accepted_subject' => 'Deine Bewerbung wurde angenommen',
             'accepted_message' => "Hallo {minecraft_name},\n\nvielen Dank für deine Bewerbung. Du wurdest angenommen.\n\nViel Spaß auf dem Server!\n\nDein Serverteam",
@@ -224,6 +225,81 @@ final class MCB_Whitelist_Support {
     }
 
     /**
+     * Liefert die aktuelle Dateigröße der Server-Log-Datei (für den
+     * Vorher/Nachher-Vergleich in read_command_log_result()), oder null, wenn
+     * kein Pfad hinterlegt oder die Datei nicht lesbar ist.
+     */
+    public static function server_log_size($settings) {
+        $path = trim($settings['server_log_path']);
+
+        if ($path === '' || !is_readable($path)) {
+            return null;
+        }
+
+        clearstatcache(true, $path);
+        $size = filesize($path);
+
+        return $size === false ? null : $size;
+    }
+
+    /**
+     * Liest die seit $size_before neu an die Server-Log-Datei angehängten
+     * Zeilen und wertet sie mit derselben Erkennung wie Webhook-Antworten aus
+     * (interpret_webhook_response()) - das erfasst auch Meldungen wie die
+     * Floodgate-XUID-Fehler, die laut GeyserMC/Floodgate#261 nicht zuverlässig
+     * über RCON zurückgegeben werden, aber immer im Log landen.
+     *
+     * Wartet vor dem Lesen kurz (2 Sekunden), weil der eigentliche
+     * Whitelist-Befehl serverseitig asynchron in einem Thread-Pool ausgeführt
+     * wird und die Log-Zeile deshalb erst kurz nach dem Absenden erscheint.
+     *
+     * Gibt null zurück, wenn keine Aussage möglich ist (kein Pfad, $size_before
+     * unbekannt, keine neuen Zeilen, oder die neuen Zeilen ergeben kein
+     * eindeutiges Ergebnis), sonst ein Array mit 'success' (true/false) und
+     * 'message'.
+     */
+    public static function read_command_log_result($settings, $size_before) {
+        $path = trim($settings['server_log_path']);
+
+        if ($path === '' || $size_before === null || !is_readable($path)) {
+            return null;
+        }
+
+        sleep(2);
+
+        clearstatcache(true, $path);
+        $size_after = filesize($path);
+
+        if ($size_after === false || $size_after <= $size_before) {
+            return null;
+        }
+
+        $handle = fopen($path, 'r');
+        if (!$handle) {
+            return null;
+        }
+
+        fseek($handle, $size_before);
+        $new_content = fread($handle, $size_after - $size_before);
+        fclose($handle);
+
+        if ($new_content === false || trim($new_content) === '') {
+            return null;
+        }
+
+        $interpreted = self::interpret_webhook_response($new_content);
+
+        if ($interpreted['success'] === null) {
+            return null;
+        }
+
+        return array(
+            'success' => $interpreted['success'],
+            'message' => $interpreted['text'] !== null ? $interpreted['text'] : '',
+        );
+    }
+
+    /**
      * Sendet einen Add/Remove/Check-Befehl an den Root-Server-Webhook und wertet
      * die Antwort aus. Gibt ein Array mit 'success' (true/false/'warning'/null)
      * und 'message' zurück.
@@ -333,27 +409,44 @@ final class MCB_Whitelist_Support {
 
     /**
      * Führt einen Add/Remove-Befehl über den Webhook aus und verifiziert das
-     * Ergebnis danach zusätzlich über die lokale whitelist.json, falls
-     * eingerichtet. Das ist nötig, weil viele Root-Server-Skripte nur melden,
-     * dass der Befehl technisch ausgeführt wurde (z. B. per RCON), nicht aber,
-     * ob Minecraft den Spieler dabei überhaupt gefunden hat - ein ungültiger
-     * Name kann so trotz "couldn't find player" im Server-Log als "Erfolg"
-     * durchgereicht werden. Die lokale Datei zeigt den tatsächlichen
+     * Ergebnis danach zusätzlich über die Server-Log-Datei und die lokale
+     * whitelist.json, falls eingerichtet. Das ist nötig, weil viele
+     * Root-Server-Skripte nur melden, dass der Befehl technisch ausgeführt
+     * wurde (z. B. per RCON), nicht aber, ob Minecraft den Spieler dabei
+     * überhaupt gefunden hat - manche Fehler (z. B. Floodgates XUID-Fehler,
+     * siehe GeyserMC/Floodgate#261) kommen über RCON nachweislich gar nicht
+     * zurück und landen nur im Server-Log. Ist ein Log-Pfad hinterlegt, wird
+     * deshalb direkt nach dem Befehl (nach kurzer Wartezeit, da die Ausführung
+     * serverseitig asynchron läuft) das seither neu geschriebene Log
+     * ausgewertet und ersetzt bei eindeutigem Ergebnis die Webhook-Antwort.
+     * Die lokale whitelist.json zeigt danach zusätzlich den tatsächlichen
      * Serverzustand und ist deshalb maßgeblich, wenn sie verfügbar ist.
      *
      * Ausnahme: ein "nicht gefunden" nach einem "add" bei Bedrock (siehe
-     * local_absence_is_reliable()) ist nicht zuverlässig genug, um einen vom
-     * Webhook gemeldeten Erfolg zu überschreiben - dort bleibt die
-     * Webhook-Antwort maßgeblich wie vor Einführung dieser Verifizierung.
+     * local_absence_is_reliable()) ist nicht zuverlässig genug, um einen
+     * gemeldeten Erfolg zu überschreiben - dort bleibt die (ggf. durch das Log
+     * bereits verbesserte) Webhook-Antwort maßgeblich.
      *
      * Für alle anderen Aktionen (insbesondere "check") wird unverändert nur
      * call_webhook() genutzt, da dort nichts auszuführen/verifizieren ist.
      */
     public static function execute_and_verify($settings, $application, $action = 'add') {
+        $log_size_before = in_array($action, array('add', 'remove'), true)
+            ? self::server_log_size($settings)
+            : null;
+
         $webhook = self::call_webhook($settings, $application, $action);
 
         if (!in_array($action, array('add', 'remove'), true)) {
             return $webhook;
+        }
+
+        $log_result = self::read_command_log_result($settings, $log_size_before);
+        if ($log_result !== null) {
+            // Das Log ist die verlässlichste Quelle für die tatsächliche
+            // Server-Antwort - ersetzt die (ggf. leere/unvollständige)
+            // Webhook-Antwort, bevor die whitelist.json-Prüfung darauf aufbaut.
+            $webhook = $log_result;
         }
 
         $local = self::read_local_whitelist_status($settings, $application);
@@ -1841,6 +1934,22 @@ class MC_Bewerbungen_Safe_Plugin {
                         </td>
                     </tr>
                     <tr>
+                        <th><label for="server_log_path">Pfad zur Server-Log-Datei (optional)</label></th>
+                        <td>
+                            <input class="regular-text" type="text" id="server_log_path" name="server_log_path" value="<?php echo esc_attr($settings['server_log_path']); ?>" placeholder="/var/opt/minecraft/crafty/crafty-4/servers/&lt;server-id&gt;/logs/latest.log">
+                            <p class="description">
+                                Ebenfalls nur ausfüllen, wenn WordPress diese Datei lesen kann. Direkt nach „Annehmen" oder
+                                „Zur Whitelist hinzufügen"/„Von Whitelist entfernen" liest das Plugin die seither neu
+                                geschriebenen Log-Zeilen aus (mit kurzer Wartezeit, da der Befehl serverseitig asynchron
+                                ausgeführt wird) und wertet sie genauso aus wie eine Webhook-Antwort. Das fängt Fälle ab, in
+                                denen die eigentliche Fehlermeldung nachweislich <strong>nicht</strong> zuverlässig über RCON
+                                zurückkommt, sondern nur im Log landet (bekanntes Verhalten bei Bedrock/Floodgate, siehe
+                                <a href="https://github.com/GeyserMC/Floodgate/issues/261" target="_blank" rel="noopener">GeyserMC/Floodgate#261</a>).
+                                Läuft euer Root-Server-Skript nicht auf demselben Server wie WordPress, leer lassen.
+                            </p>
+                        </td>
+                    </tr>
+                    <tr>
                         <th><label for="whitelist_autocheck_enabled">Automatische tägliche Prüfung</label></th>
                         <td>
                             <label>
@@ -1958,6 +2067,7 @@ class MC_Bewerbungen_Safe_Plugin {
             'webhook_url' => isset($_POST['webhook_url']) ? esc_url_raw(wp_unslash($_POST['webhook_url'])) : '',
             'webhook_secret' => isset($_POST['webhook_secret']) ? sanitize_text_field(wp_unslash($_POST['webhook_secret'])) : '',
             'whitelist_json_path' => isset($_POST['whitelist_json_path']) ? trim(sanitize_text_field(wp_unslash($_POST['whitelist_json_path']))) : '',
+            'server_log_path' => isset($_POST['server_log_path']) ? trim(sanitize_text_field(wp_unslash($_POST['server_log_path']))) : '',
             'whitelist_autocheck_enabled' => isset($_POST['whitelist_autocheck_enabled']) ? '1' : '0',
             'webhook_success_text' => isset($_POST['webhook_success_text']) ? trim(sanitize_text_field(wp_unslash($_POST['webhook_success_text']))) : '',
             'webhook_failed_text' => isset($_POST['webhook_failed_text']) ? trim(sanitize_text_field(wp_unslash($_POST['webhook_failed_text']))) : '',
