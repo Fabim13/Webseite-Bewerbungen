@@ -2,7 +2,7 @@
 /*
 Plugin Name: Minecraft Bewerbungen
 Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
-Version: 3.3.0
+Version: 3.3.1
 Author: Serverteam
 Requires at least: 5.8
 Requires PHP: 7.2
@@ -1506,6 +1506,9 @@ class MC_Bewerbungen_Safe_Plugin {
                 'unknown player', 'unbekannter spieler', 'does not exist', 'existiert nicht',
                 'not found', 'nicht gefunden', 'no such player', 'kein spieler gefunden',
                 'invalid player', 'ungültiger spieler', 'error', 'fehler', 'failed', 'fehlgeschlagen',
+                "couldn't find", 'could not find', "can't find", 'cannot find', 'can not find',
+                'unable to find', 'no such profile', 'no profile', 'profile not found',
+                'kein profil gefunden', 'konnte nicht gefunden werden',
             );
 
             foreach ($failure_phrases as $phrase) {
@@ -2066,6 +2069,39 @@ final class MCB_Frontend_Portal {
 
         $clean = trim(wp_strip_all_tags($raw_body));
         $result['text'] = $clean !== '' ? $clean : null;
+
+        if ($result['success'] === null && $result['text'] !== null) {
+            $failure_phrases = array(
+                'unknown player', 'unbekannter spieler', 'does not exist', 'existiert nicht',
+                'not found', 'nicht gefunden', 'no such player', 'kein spieler gefunden',
+                'invalid player', 'ungültiger spieler', 'error', 'fehler', 'failed', 'fehlgeschlagen',
+                "couldn't find", 'could not find', "can't find", 'cannot find', 'can not find',
+                'unable to find', 'no such profile', 'no profile', 'profile not found',
+                'kein profil gefunden', 'konnte nicht gefunden werden',
+            );
+
+            foreach ($failure_phrases as $phrase) {
+                if (preg_match('/\b' . preg_quote($phrase, '/') . '\b/i', $result['text'])) {
+                    $result['success'] = false;
+                    break;
+                }
+            }
+
+            if ($result['success'] === null) {
+                $success_phrases = array(
+                    'added .* to the whitelist', 'zur whitelist hinzugefügt', 'hinzugefügt',
+                    'whitelisted', 'erfolgreich',
+                );
+
+                foreach ($success_phrases as $phrase) {
+                    if (preg_match('/' . $phrase . '/i', $result['text'])) {
+                        $result['success'] = true;
+                        break;
+                    }
+                }
+            }
+        }
+
         return $result;
     }
 
