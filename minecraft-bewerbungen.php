@@ -2,7 +2,7 @@
 /*
 Plugin Name: Minecraft Bewerbungen
 Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
-Version: 3.6.1
+Version: 3.7.0
 Author: Serverteam
 Requires at least: 5.8
 Requires PHP: 7.2
@@ -35,6 +35,7 @@ class MC_Bewerbungen_Safe_Plugin {
         add_action('admin_post_mc_bewerbung_retry_whitelist', array($this, 'handle_whitelist_retry_action'));
         add_action('admin_post_mc_bewerbung_check_whitelist', array($this, 'handle_whitelist_check_action'));
         add_action('admin_post_mc_bewerbung_mark_manual', array($this, 'handle_whitelist_mark_manual_action'));
+        add_action('admin_post_mc_bewerbung_bulk_check', array($this, 'handle_bulk_check_action'));
         add_action('admin_post_mc_bewerbung_note', array($this, 'handle_note_save'));
         add_action('admin_post_mc_bewerbung_edit_name', array($this, 'handle_name_edit'));
         add_action('admin_post_mc_bewerbung_settings', array($this, 'handle_settings_save'));
@@ -1055,6 +1056,18 @@ class MC_Bewerbungen_Safe_Plugin {
         <div class="wrap">
             <h1>Minecraft Bewerbungen – Einstellungen</h1>
 
+            <?php if (isset($_GET['saved'])) : ?>
+                <div class="notice notice-success is-dismissible"><p>Einstellungen gespeichert.</p></div>
+            <?php endif; ?>
+            <?php if (isset($_GET['bulk_checked'])) : ?>
+                <div class="notice notice-success is-dismissible">
+                    <p>
+                        Massenprüfung abgeschlossen: <?php echo (int) $_GET['bulk_total']; ?> offene Bewerbung(en) geprüft,
+                        davon <?php echo (int) $_GET['bulk_success']; ?> jetzt als erfolgreich whitelistet markiert.
+                    </p>
+                </div>
+            <?php endif; ?>
+
             <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
                 <?php wp_nonce_field('mc_bewerbung_settings', 'mc_settings_nonce'); ?>
                 <input type="hidden" name="action" value="mc_bewerbung_settings">
@@ -1359,6 +1372,22 @@ class MC_Bewerbungen_Safe_Plugin {
 
                 <p><button class="button button-primary" type="submit">Speichern</button></p>
             </form>
+
+            <div class="card" style="max-width:640px;margin-top:20px;padding:16px 20px;">
+                <h2>Massenprüfung (einmalig, z. B. nach Neuinstallation)</h2>
+                <p class="description">
+                    Prüft alle angenommenen Bewerbungen, deren Whitelist-Status noch nicht als erfolgreich bestätigt ist
+                    (genau die, bei denen aktuell „🔁 Zur Whitelist hinzufügen"/„🔎 Whitelist-Status prüfen" erscheint), und
+                    aktualisiert ihren Status – vorrangig über die lokale whitelist.json, sonst über den Webhook. Praktisch
+                    z. B. direkt nach dem Eintragen des Pfads zur whitelist.json oben, damit nicht jede Bewerbung einzeln
+                    geöffnet werden muss.
+                </p>
+                <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" onsubmit="return confirm('Alle angenommenen Bewerbungen ohne bestätigten Whitelist-Erfolg jetzt prüfen? Das kann je nach Anzahl etwas dauern.');">
+                    <?php wp_nonce_field('mc_bulk_check', 'mc_bulk_check_nonce'); ?>
+                    <input type="hidden" name="action" value="mc_bewerbung_bulk_check">
+                    <button class="button button-primary" type="submit">Alle offenen Whitelist-Status jetzt prüfen</button>
+                </form>
+            </div>
         </div>
         <?php
     }
@@ -1921,33 +1950,13 @@ class MC_Bewerbungen_Safe_Plugin {
             exit;
         }
 
-        $local = $this->read_local_whitelist_status($application);
-
-        if ($local !== null && $local['success'] !== null) {
-            $result_message = $local['message'];
-            $webhook_success = $local['success'] ? '1' : '0';
-        } else {
-            $webhook = $this->call_whitelist_webhook($application, 'check');
-            $result_message = $webhook['message'];
-            $webhook_success = $webhook['success'] === true
-                ? '1'
-                : ($webhook['success'] === false
-                    ? '0'
-                    : ($webhook['success'] === 'warning' ? 'w' : ''));
-
-            if ($local !== null && $webhook_success === '') {
-                // Weder lokale Datei noch Webhook lieferten ein eindeutiges Ergebnis:
-                // beide Meldungen zusammen anzeigen, damit die Ursache erkennbar bleibt.
-                $result_message = $local['message'] . ($result_message !== '' ? ' / ' . $result_message : '');
-                $webhook_success = 'w';
-            }
-        }
+        $result = $this->resolve_whitelist_check($application);
 
         $wpdb->update(
             $this->table_name,
             array(
-                'webhook_result' => $result_message,
-                'webhook_success' => $webhook_success,
+                'webhook_result' => $result['message'],
+                'webhook_success' => $result['success'],
             ),
             array('id' => $id),
             array('%s', '%s'),
@@ -1955,6 +1964,93 @@ class MC_Bewerbungen_Safe_Plugin {
         );
 
         wp_safe_redirect($redirect_url);
+        exit;
+    }
+
+    /**
+     * Ermittelt den Whitelist-Status einer angenommenen Bewerbung (lokale
+     * whitelist.json, sonst Webhook-Aktion "check") - gemeinsam genutzt von
+     * handle_whitelist_check_action() (Einzelprüfung) und
+     * handle_bulk_check_action() (Massenprüfung). Führt keinen Add/Remove-Befehl
+     * aus. Gibt ein Array mit 'success' ('1'/'0'/'w'/'') und 'message' zurück.
+     */
+    private function resolve_whitelist_check($application) {
+        $local = $this->read_local_whitelist_status($application);
+
+        if ($local !== null && $local['success'] !== null) {
+            return array('message' => $local['message'], 'success' => $local['success'] ? '1' : '0');
+        }
+
+        $webhook = $this->call_whitelist_webhook($application, 'check');
+        $message = $webhook['message'];
+        $success = $webhook['success'] === true
+            ? '1'
+            : ($webhook['success'] === false
+                ? '0'
+                : ($webhook['success'] === 'warning' ? 'w' : ''));
+
+        if ($local !== null && $success === '') {
+            // Weder lokale Datei noch Webhook lieferten ein eindeutiges Ergebnis:
+            // beide Meldungen zusammen anzeigen, damit die Ursache erkennbar bleibt.
+            $message = $local['message'] . ($message !== '' ? ' / ' . $message : '');
+            $success = 'w';
+        }
+
+        return array('message' => $message, 'success' => $success);
+    }
+
+    /**
+     * Massenprüfung: geht einmalig alle angenommenen Bewerbungen ohne bestätigten
+     * Whitelist-Erfolg durch und aktualisiert deren Status (siehe
+     * resolve_whitelist_check()). Gedacht für den Einstieg nach einer
+     * Neuinstallation oder nachdem der Pfad zur lokalen whitelist.json
+     * eingetragen wurde, damit nicht jede Bewerbung einzeln geprüft werden muss.
+     */
+    public function handle_bulk_check_action() {
+        if (!current_user_can('manage_options')) {
+            wp_die('Keine Berechtigung.');
+        }
+
+        if (!isset($_POST['mc_bulk_check_nonce']) || !wp_verify_nonce($_POST['mc_bulk_check_nonce'], 'mc_bulk_check')) {
+            wp_die('Sicherheitsprüfung fehlgeschlagen.');
+        }
+
+        if (!$this->table_exists()) {
+            wp_die('Datenbanktabelle fehlt.');
+        }
+
+        global $wpdb;
+
+        $applications = $wpdb->get_results(
+            "SELECT * FROM {$this->table_name} WHERE status = 'accepted' AND (webhook_success IS NULL OR webhook_success != '1')"
+        );
+
+        $total = count($applications);
+        $now_success = 0;
+
+        foreach ($applications as $application) {
+            $result = $this->resolve_whitelist_check($application);
+
+            $wpdb->update(
+                $this->table_name,
+                array(
+                    'webhook_result' => $result['message'],
+                    'webhook_success' => $result['success'],
+                ),
+                array('id' => $application->id),
+                array('%s', '%s'),
+                array('%d')
+            );
+
+            if ($result['success'] === '1') {
+                $now_success++;
+            }
+        }
+
+        wp_safe_redirect(add_query_arg(
+            array('bulk_checked' => 1, 'bulk_total' => $total, 'bulk_success' => $now_success),
+            admin_url('admin.php?page=minecraft-bewerbungen-settings')
+        ));
         exit;
     }
 
