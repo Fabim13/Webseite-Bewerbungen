@@ -2,7 +2,7 @@
 /*
 Plugin Name: Minecraft Bewerbungen
 Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
-Version: 3.9.1
+Version: 3.10.0
 Author: Serverteam
 Requires at least: 5.8
 Requires PHP: 7.2
@@ -280,6 +280,25 @@ final class MCB_Whitelist_Support {
     }
 
     /**
+     * Ein "nicht gefunden" (success === false) aus read_local_whitelist_status()
+     * ist bei Bedrock KEIN zuverlässiger Beweis, dass der Spieler nicht (mehr)
+     * gelistet ist: Xbox-Gamertags lassen sich jederzeit kostenlos ändern, und
+     * Floodgate aktualisiert bereits bestehende whitelist.json-Einträge dabei
+     * nachweislich nicht zuverlässig (bekanntes Verhalten, siehe
+     * https://github.com/GeyserMC/Floodgate/issues/67). Ein Spieler kann also
+     * unter einem alten Gamertag weiterhin gültig gelistet sein, obwohl sein
+     * aktueller Name in der Datei keinen Treffer ergibt. Bei Java ist der Name
+     * dagegen stabil (Mojang-Konto), ein "nicht gefunden" bleibt dort zuverlässig.
+     *
+     * Ein tatsächlicher Namenstreffer (success === true) ist dagegen bei beiden
+     * Editionen immer zuverlässig - deshalb prüft nur diese Methode den
+     * negativen Fall.
+     */
+    private static function local_absence_is_reliable($application) {
+        return $application->edition !== 'bedrock';
+    }
+
+    /**
      * Ermittelt den aktuellen Whitelist-Status einer angenommenen Bewerbung, ohne
      * einen Add/Remove-Befehl auszuführen. Nutzt vorrangig die lokale
      * whitelist.json (siehe read_local_whitelist_status()), sonst die
@@ -291,8 +310,12 @@ final class MCB_Whitelist_Support {
      */
     public static function resolve_check($settings, $application) {
         $local = self::read_local_whitelist_status($settings, $application);
+        $local_is_authoritative = $local !== null && (
+            $local['success'] === true
+            || ($local['success'] === false && self::local_absence_is_reliable($application))
+        );
 
-        if ($local !== null && $local['success'] !== null) {
+        if ($local_is_authoritative) {
             return array('success' => $local['success'], 'message' => $local['message']);
         }
 
@@ -318,6 +341,11 @@ final class MCB_Whitelist_Support {
      * durchgereicht werden. Die lokale Datei zeigt den tatsächlichen
      * Serverzustand und ist deshalb maßgeblich, wenn sie verfügbar ist.
      *
+     * Ausnahme: ein "nicht gefunden" nach einem "add" bei Bedrock (siehe
+     * local_absence_is_reliable()) ist nicht zuverlässig genug, um einen vom
+     * Webhook gemeldeten Erfolg zu überschreiben - dort bleibt die
+     * Webhook-Antwort maßgeblich wie vor Einführung dieser Verifizierung.
+     *
      * Für alle anderen Aktionen (insbesondere "check") wird unverändert nur
      * call_webhook() genutzt, da dort nichts auszuführen/verifizieren ist.
      */
@@ -342,6 +370,13 @@ final class MCB_Whitelist_Support {
             // Lokale Datei bestätigt den gewünschten Zustand - das gilt als Erfolg,
             // unabhängig davon, was der Webhook selbst gemeldet hat.
             return array('success' => true, 'message' => $local['message']);
+        }
+
+        if (!$local['success'] && !self::local_absence_is_reliable($application)) {
+            // Bedrock + "add" + nicht gefunden: kein zuverlässiger Fehlschlags-Beweis
+            // (siehe local_absence_is_reliable()) - Webhook-Ergebnis unverändert
+            // übernehmen statt fälschlich auf Fehlschlag zu setzen.
+            return $webhook;
         }
 
         // Datei widerspricht dem Webhook-Ergebnis (z. B. Webhook meldet "Erfolg",
@@ -1762,6 +1797,18 @@ class MC_Bewerbungen_Safe_Plugin {
                                 whitelistet wurde. Gilt für <strong>Java und Bedrock</strong>: Bedrock-Spieler (Geyser/Floodgate)
                                 stehen in derselben Datei, aber mit vorangestelltem „.“ vor dem Namen – das prüft das Plugin
                                 automatisch mit.
+                            </p>
+                            <p class="description">
+                                Wichtig bei Bedrock: Xbox-Gamertags lassen sich jederzeit kostenlos ändern, und Floodgate
+                                aktualisiert bereits bestehende Einträge in der whitelist.json dabei nachweislich nicht
+                                zuverlässig (bekanntes Verhalten, siehe
+                                <a href="https://github.com/GeyserMC/Floodgate/issues/67" target="_blank" rel="noopener">GeyserMC/Floodgate#67</a>).
+                                Ein Spieler kann also unter einem alten Gamertag weiterhin gültig gelistet sein, auch wenn
+                                sein aktueller Name keinen Treffer in der Datei ergibt. Deshalb gilt bei Bedrock nur ein
+                                tatsächlicher Namenstreffer als zuverlässiger Beweis – ein „nicht gefunden" führt dort
+                                <strong>nicht</strong> automatisch zu „❌ Fehlgeschlagen", sondern die Webhook-Antwort bleibt
+                                in diesem Fall maßgeblich. Bei Java ist der Name stabil (Mojang-Konto), dort bleibt „nicht
+                                gefunden" weiterhin zuverlässig.
                             </p>
                         </td>
                     </tr>
