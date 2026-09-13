@@ -2,7 +2,7 @@
 /*
 Plugin Name: Minecraft Bewerbungen
 Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
-Version: 3.7.1
+Version: 3.8.0
 Author: Serverteam
 Requires at least: 5.8
 Requires PHP: 7.2
@@ -12,15 +12,302 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
+/**
+ * Gemeinsam von MC_Bewerbungen_Safe_Plugin (WordPress-Backend) und
+ * MCB_Frontend_Portal (eigenständiges Bewerbungspanel) genutzte Logik für
+ * Einstellungen sowie die Whitelist-Webhook-/Datei-Prüfung. Beide Oberflächen
+ * arbeiten auf denselben Daten (dieselbe Options-Tabelle); diese Logik lag
+ * zuvor doppelt vor, wodurch Änderungen leicht auseinanderlaufen konnten
+ * (z. B. fehlte eine Fehlererkennung zeitweise nur im Portal). Enthält
+ * bewusst keine WordPress-Hooks/Menüs - das bleibt Sache der beiden Klassen.
+ */
+final class MCB_Whitelist_Support {
+
+    const OPTION_NAME = 'mc_bewerbungen_safe_settings';
+
+    public static function get_settings() {
+        $defaults = array(
+            'email_field_enabled' => '1',
+            'email_required' => '0',
+            'real_name_required' => '1',
+            'prevent_duplicate_pending' => '1',
+            'reason_min_length' => '5',
+            'admin_notify_enabled' => '0',
+            'admin_notify_email' => '',
+            'admin_notify_subject' => '',
+            'admin_notify_message' => '',
+            'discord_notify_enabled' => '0',
+            'discord_webhook_url' => '',
+            'discord_message' => '',
+            'from_name' => '',
+            'from_email' => '',
+            'webhook_url' => '',
+            'webhook_secret' => '',
+            'webhook_success_text' => '',
+            'webhook_failed_text' => '',
+            'webhook_warning_text' => '',
+            'whitelist_json_path' => '',
+            'whitelist_autocheck_enabled' => '1',
+            'accepted_subject' => 'Deine Bewerbung wurde angenommen',
+            'accepted_message' => "Hallo {minecraft_name},\n\nvielen Dank für deine Bewerbung. Du wurdest angenommen.\n\nViel Spaß auf dem Server!\n\nDein Serverteam",
+            'rejected_subject' => 'Deine Bewerbung wurde abgelehnt',
+            'rejected_message' => "Hallo {minecraft_name},\n\nvielen Dank für deine Bewerbung. Leider wurde deine Bewerbung abgelehnt.\n\nViele Grüße\nDein Serverteam",
+        );
+
+        return wp_parse_args(get_option(self::OPTION_NAME, array()), $defaults);
+    }
+
+    public static function webhook_command($application, $action = 'add') {
+        $verb = $application->edition === 'bedrock' ? 'fwhitelist' : 'whitelist';
+        return $verb . ' ' . $action . ' ' . $application->minecraft_name;
+    }
+
+    /**
+     * Wertet die Rohantwort des Whitelist-Webhooks aus und liefert ein sauberes Ergebnis:
+     * - 'success': true = Erfolg erkannt, false = Fehler erkannt, null = nicht eindeutig
+     * - 'text': eine saubere, kurze Anzeige-Nachricht (nie rohes JSON mit {}/"")
+     *
+     * Erkennt sowohl JSON-Antworten (Felder success/ok/status + message/output/error/reason)
+     * als auch Klartext-Antworten wie "Unknown player" oder "Added NAME to the whitelist".
+     */
+    public static function interpret_webhook_response($raw_body) {
+        $result = array('success' => null, 'text' => null);
+
+        if ($raw_body === '') {
+            return $result;
+        }
+
+        $decoded = json_decode($raw_body, true);
+
+        if (is_array($decoded)) {
+            if (array_key_exists('success', $decoded)) {
+                $result['success'] = (bool) $decoded['success'];
+            } elseif (array_key_exists('ok', $decoded)) {
+                $result['success'] = (bool) $decoded['ok'];
+            } elseif (isset($decoded['status']) && is_string($decoded['status'])) {
+                $status = strtolower($decoded['status']);
+                if (in_array($status, array('ok', 'success', 'done', 'whitelisted'), true)) {
+                    $result['success'] = true;
+                } elseif (in_array($status, array('failed', 'error', 'fail'), true)) {
+                    $result['success'] = false;
+                }
+            }
+
+            foreach (array('message', 'output', 'error', 'reason') as $key) {
+                if (isset($decoded[$key]) && is_string($decoded[$key]) && trim($decoded[$key]) !== '') {
+                    $result['text'] = trim($decoded[$key]);
+                    break;
+                }
+            }
+
+            if ($result['text'] !== null) {
+                return $result;
+            }
+        }
+
+        // Kein verwertbares JSON (oder JSON ohne Textfeld) – Klartext-Antwort verwenden
+        $clean = trim(wp_strip_all_tags($raw_body));
+        $result['text'] = $clean !== '' ? $clean : null;
+
+        if ($result['success'] === null && $result['text'] !== null) {
+            $failure_phrases = array(
+                'unknown player', 'unbekannter spieler', 'does not exist', 'existiert nicht',
+                'not found', 'nicht gefunden', 'no such player', 'kein spieler gefunden',
+                'invalid player', 'ungültiger spieler', 'error', 'fehler', 'failed', 'fehlgeschlagen',
+                "couldn't find", 'could not find', "can't find", 'cannot find', 'can not find',
+                'unable to find', 'no such profile', 'no profile', 'profile not found',
+                'kein profil gefunden', 'konnte nicht gefunden werden',
+            );
+
+            foreach ($failure_phrases as $phrase) {
+                if (preg_match('/\b' . preg_quote($phrase, '/') . '\b/i', $result['text'])) {
+                    $result['success'] = false;
+                    break;
+                }
+            }
+
+            if ($result['success'] === null) {
+                $success_phrases = array(
+                    'added .* to the whitelist', 'zur whitelist hinzugefügt', 'hinzugefügt',
+                    'whitelisted', 'erfolgreich',
+                );
+
+                foreach ($success_phrases as $phrase) {
+                    if (preg_match('/' . $phrase . '/i', $result['text'])) {
+                        $result['success'] = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * Liest den Whitelist-Status direkt aus der lokalen whitelist.json (nur wenn
+     * WordPress auf demselben Server läuft und der Pfad in den Einstellungen
+     * hinterlegt ist). Zuverlässiger als der Webhook, weil unabhängig davon, ob
+     * das Root-Server-Skript die Aktion "check" unterstützt, und deckt auch den
+     * Fall ab, dass ein Spieler direkt am Server-Panel whitelistet wurde.
+     *
+     * Bedrock-Spieler (per Geyser/Floodgate) landen in derselben whitelist.json,
+     * aber mit vorangestelltem Floodgate-Präfix "." vor dem Namen - das wird beim
+     * Abgleich berücksichtigt.
+     *
+     * Gibt null zurück, wenn diese Prüfung nicht anwendbar ist (kein Pfad
+     * hinterlegt), sonst ein Array mit 'success' (true/false/null) und 'message'.
+     */
+    public static function read_local_whitelist_status($settings, $application) {
+        $path = trim($settings['whitelist_json_path']);
+
+        if ($path === '') {
+            return null;
+        }
+
+        if (!is_readable($path)) {
+            return array('success' => null, 'message' => 'Lokale whitelist.json nicht lesbar (Pfad prüfen): ' . $path);
+        }
+
+        $raw = file_get_contents($path);
+        $data = json_decode((string) $raw, true);
+
+        if (!is_array($data)) {
+            return array('success' => null, 'message' => 'Lokale whitelist.json enthält kein gültiges JSON.');
+        }
+
+        $expected_name = $application->edition === 'bedrock' ? '.' . $application->minecraft_name : $application->minecraft_name;
+
+        foreach ($data as $entry) {
+            if (is_array($entry) && isset($entry['name']) && strcasecmp((string) $entry['name'], $expected_name) === 0) {
+                return array('success' => true, 'message' => 'Laut lokaler whitelist.json aktuell gelistet (als "' . $expected_name . '").');
+            }
+        }
+
+        return array('success' => false, 'message' => 'Laut lokaler whitelist.json aktuell NICHT gelistet.');
+    }
+
+    /**
+     * Sendet einen Add/Remove/Check-Befehl an den Root-Server-Webhook und wertet
+     * die Antwort aus. Gibt ein Array mit 'success' (true/false/'warning'/null)
+     * und 'message' zurück.
+     */
+    public static function call_webhook($settings, $application, $action = 'add') {
+        if (empty($settings['webhook_url'])) {
+            return array('success' => null, 'message' => 'Kein Webhook eingerichtet.');
+        }
+
+        $command = self::webhook_command($application, $action);
+
+        $payload = array(
+            'secret' => $settings['webhook_secret'],
+            'action' => $action,
+            'minecraft_name' => $application->minecraft_name,
+            'real_name' => isset($application->real_name) ? $application->real_name : '',
+            'discord_name' => isset($application->discord_name) ? $application->discord_name : '',
+            'edition' => $application->edition,
+            'command' => $command,
+        );
+
+        $response = wp_remote_post($settings['webhook_url'], array(
+            'timeout' => 15,
+            'headers' => array('Content-Type' => 'application/json'),
+            'body' => wp_json_encode($payload),
+        ));
+
+        if (is_wp_error($response)) {
+            return array('success' => false, 'message' => 'Verbindungsfehler: ' . $response->get_error_message());
+        }
+
+        $code = (int) wp_remote_retrieve_response_code($response);
+        $raw_body = trim(wp_remote_retrieve_body($response));
+
+        // Antwort auswerten – egal ob HTTP 2xx oder ein Fehlercode wie 500:
+        // Immer zuerst versuchen, ein sauberes JSON-Feld (success/ok/status/message) zu lesen,
+        // statt den rohen Antwort-Text (mit {}, "", etc.) direkt anzuzeigen.
+        $interpreted = self::interpret_webhook_response($raw_body);
+        $display_text = $interpreted['text'] !== null ? $interpreted['text'] : '';
+
+        if (($code < 200 || $code >= 300) && $interpreted['success'] !== true) {
+            return array('success' => false, 'message' => $display_text !== '' ? $display_text : ('HTTP ' . $code));
+        }
+
+        if ($interpreted['success'] === true) {
+            return array('success' => true, 'message' => $display_text !== '' ? $display_text : 'Erfolgreich ausgeführt.');
+        }
+
+        if ($interpreted['success'] === false) {
+            return array('success' => false, 'message' => $display_text !== '' ? $display_text : 'Fehler laut Server-Antwort.');
+        }
+
+        return array('success' => 'warning', 'message' => $display_text !== '' ? $display_text : 'Antwort nicht eindeutig.');
+    }
+
+    /**
+     * Ermittelt den aktuellen Whitelist-Status einer angenommenen Bewerbung, ohne
+     * einen Add/Remove-Befehl auszuführen. Nutzt vorrangig die lokale
+     * whitelist.json (siehe read_local_whitelist_status()), sonst die
+     * Webhook-Aktion "check" beim Root-Server. Liefern weder die lokale Datei
+     * noch der Webhook ein eindeutiges Ergebnis, werden beide Meldungen
+     * zusammen zurückgegeben, damit die Ursache erkennbar bleibt.
+     *
+     * Gibt ein Array mit 'success' (true/false/'warning'/null) und 'message' zurück.
+     */
+    public static function resolve_check($settings, $application) {
+        $local = self::read_local_whitelist_status($settings, $application);
+
+        if ($local !== null && $local['success'] !== null) {
+            return array('success' => $local['success'], 'message' => $local['message']);
+        }
+
+        $webhook = self::call_webhook($settings, $application, 'check');
+
+        if ($local !== null && $webhook['success'] === null) {
+            return array(
+                'success' => 'warning',
+                'message' => $local['message'] . ($webhook['message'] !== '' ? ' / ' . $webhook['message'] : ''),
+            );
+        }
+
+        return $webhook;
+    }
+
+    /**
+     * Wandelt den kanonischen Erfolgswert (true/false/'warning'/null) in den in
+     * der Datenbank/den Templates verwendeten String-Code um ('1'/'0'/'w'/'').
+     */
+    public static function success_to_code($success) {
+        if ($success === true) {
+            return '1';
+        }
+        if ($success === false) {
+            return '0';
+        }
+        if ($success === 'warning') {
+            return 'w';
+        }
+        return '';
+    }
+}
+
 class MC_Bewerbungen_Safe_Plugin {
     private $table_name;
     private $option_name = 'mc_bewerbungen_safe_settings';
+    const WHITELIST_CRON_HOOK = 'mc_bewerbung_daily_whitelist_check';
 
     public function __construct() {
         global $wpdb;
         $this->table_name = $wpdb->prefix . 'minecraft_applications';
 
         register_activation_hook(__FILE__, array($this, 'activate'));
+        register_deactivation_hook(__FILE__, array($this, 'deactivate'));
+
+        add_action(self::WHITELIST_CRON_HOOK, array($this, 'run_scheduled_whitelist_check'));
+        // Sicherheitsnetz: register_activation_hook feuert nur bei echtem
+        // Deaktivieren+Aktivieren, nicht beim bloßen Hochladen einer neuen ZIP
+        // über ein bereits aktives Plugin. Ohne diesen Check würde der Cron-Job
+        // nach einem Update per ZIP-Upload nie neu eingeplant.
+        add_action('init', array($this, 'maybe_schedule_whitelist_cron'));
 
         add_shortcode('minecraft_bewerbung', array($this, 'render_form'));
 
@@ -70,6 +357,24 @@ class MC_Bewerbungen_Safe_Plugin {
 
         require_once ABSPATH . 'wp-admin/includes/upgrade.php';
         dbDelta($sql);
+
+        $this->maybe_schedule_whitelist_cron();
+    }
+
+    public function deactivate() {
+        wp_clear_scheduled_hook(self::WHITELIST_CRON_HOOK);
+    }
+
+    /**
+     * Plant den täglichen Whitelist-Prüflauf ein, falls noch nicht geschehen.
+     * Wird sowohl bei der Aktivierung als auch bei jedem "init" aufgerufen (siehe
+     * Konstruktor) als Sicherheitsnetz für den Fall, dass activate() z. B. nach
+     * einem reinen ZIP-Update nicht erneut ausgeführt wurde.
+     */
+    public function maybe_schedule_whitelist_cron() {
+        if (!wp_next_scheduled(self::WHITELIST_CRON_HOOK)) {
+            wp_schedule_event(time(), 'daily', self::WHITELIST_CRON_HOOK);
+        }
     }
 
     private function table_exists() {
@@ -123,24 +428,7 @@ class MC_Bewerbungen_Safe_Plugin {
     }
 
     private function get_settings() {
-        $defaults = array(
-            'email_field_enabled' => '1',
-            'email_required' => '0',
-            'real_name_required' => '1',
-            'prevent_duplicate_pending' => '1',
-            'reason_min_length' => '5',
-            'webhook_success_text' => '',
-            'webhook_failed_text' => '',
-            'webhook_warning_text' => '',
-            'whitelist_json_path' => '',
-            'accepted_subject' => 'Deine Bewerbung wurde angenommen',
-            'accepted_message' => "Hallo {minecraft_name},\n\nvielen Dank für deine Bewerbung. Du wurdest angenommen.\n\nViel Spaß auf dem Server!\n\nDein Serverteam",
-            'rejected_subject' => 'Deine Bewerbung wurde abgelehnt',
-            'rejected_message' => "Hallo {minecraft_name},\n\nvielen Dank für deine Bewerbung. Leider wurde deine Bewerbung abgelehnt.\n\nViele Grüße\nDein Serverteam",
-        );
-
-        $settings = get_option($this->option_name, array());
-        return wp_parse_args($settings, $defaults);
+        return MCB_Whitelist_Support::get_settings();
     }
 
     private function status_label($status) {
@@ -164,8 +452,7 @@ class MC_Bewerbungen_Safe_Plugin {
     }
 
     private function webhook_command($application, $action = 'add') {
-        $verb = $application->edition === 'bedrock' ? 'fwhitelist' : 'whitelist';
-        return $verb . ' ' . $action . ' ' . $application->minecraft_name;
+        return MCB_Whitelist_Support::webhook_command($application, $action);
     }
 
     private function render_webhook_status_cell($row) {
@@ -844,23 +1131,42 @@ class MC_Bewerbungen_Safe_Plugin {
 
         $rows = array();
         $search = isset($_GET['s']) ? trim(sanitize_text_field(wp_unslash($_GET['s']))) : '';
+        $per_page = 20;
+        $paged = isset($_GET['paged']) ? max(1, absint($_GET['paged'])) : 1;
+        $total_items = 0;
+        $total_pages = 1;
 
         if ($this->table_exists()) {
             if ($search !== '') {
                 $like = '%' . $wpdb->esc_like($search) . '%';
-                $rows = $wpdb->get_results($wpdb->prepare(
-                    "SELECT * FROM {$this->table_name}
-                     WHERE minecraft_name LIKE %s
+                $where = "WHERE minecraft_name LIKE %s
                         OR real_name LIKE %s
                         OR discord_name LIKE %s
                         OR email LIKE %s
                         OR age LIKE %s
-                        OR admin_note LIKE %s
-                     ORDER BY created_at DESC",
-                    $like, $like, $like, $like, $like, $like
+                        OR admin_note LIKE %s";
+                $like_args = array($like, $like, $like, $like, $like, $like);
+
+                $total_items = (int) $wpdb->get_var($wpdb->prepare(
+                    "SELECT COUNT(*) FROM {$this->table_name} {$where}",
+                    $like_args
+                ));
+                $total_pages = max(1, (int) ceil($total_items / $per_page));
+                $paged = min($paged, $total_pages);
+
+                $rows = $wpdb->get_results($wpdb->prepare(
+                    "SELECT * FROM {$this->table_name} {$where} ORDER BY created_at DESC LIMIT %d OFFSET %d",
+                    array_merge($like_args, array($per_page, ($paged - 1) * $per_page))
                 ));
             } else {
-                $rows = $wpdb->get_results("SELECT * FROM {$this->table_name} ORDER BY created_at DESC");
+                $total_items = (int) $wpdb->get_var("SELECT COUNT(*) FROM {$this->table_name}");
+                $total_pages = max(1, (int) ceil($total_items / $per_page));
+                $paged = min($paged, $total_pages);
+
+                $rows = $wpdb->get_results($wpdb->prepare(
+                    "SELECT * FROM {$this->table_name} ORDER BY created_at DESC LIMIT %d OFFSET %d",
+                    $per_page, ($paged - 1) * $per_page
+                ));
             }
         }
 
@@ -886,7 +1192,7 @@ class MC_Bewerbungen_Safe_Plugin {
             </form>
 
             <?php if ($search !== '') : ?>
-                <p><?php echo esc_html(sprintf('%d Ergebnis(se) für "%s"', count($rows), $search)); ?></p>
+                <p><?php echo esc_html(sprintf('%d Ergebnis(se) für "%s"', $total_items, $search)); ?></p>
             <?php endif; ?>
 
             <p class="description" style="margin:0 0 12px;">Nur die wichtigsten Angaben werden hier angezeigt. Echter Name, Discord, Edition, Alter, E-Mail, Begründung und Notiz stehen auf der Detailseite (📋 Details).</p>
@@ -1041,6 +1347,39 @@ class MC_Bewerbungen_Safe_Plugin {
                     <?php endif; ?>
                 </tbody>
             </table>
+
+            <?php if ($total_pages > 1) :
+                $page_link = function ($p) use ($search) {
+                    return admin_url('admin.php?page=minecraft-bewerbungen' . ($search !== '' ? '&s=' . urlencode($search) : '') . '&paged=' . $p);
+                };
+                $window_start = max(1, $paged - 2);
+                $window_end = min($total_pages, $paged + 2);
+            ?>
+                <div style="margin-top:16px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                    <?php if ($paged > 1) : ?>
+                        <a class="button" href="<?php echo esc_url($page_link($paged - 1)); ?>">&larr; Zurück</a>
+                    <?php endif; ?>
+                    <?php if ($window_start > 1) : ?>
+                        <a class="button" href="<?php echo esc_url($page_link(1)); ?>">1</a>
+                        <?php if ($window_start > 2) echo '<span>…</span>'; ?>
+                    <?php endif; ?>
+                    <?php for ($p = $window_start; $p <= $window_end; $p++) : ?>
+                        <?php if ($p === $paged) : ?>
+                            <span class="button button-primary" style="pointer-events:none;"><?php echo (int) $p; ?></span>
+                        <?php else : ?>
+                            <a class="button" href="<?php echo esc_url($page_link($p)); ?>"><?php echo (int) $p; ?></a>
+                        <?php endif; ?>
+                    <?php endfor; ?>
+                    <?php if ($window_end < $total_pages) : ?>
+                        <?php if ($window_end < $total_pages - 1) echo '<span>…</span>'; ?>
+                        <a class="button" href="<?php echo esc_url($page_link($total_pages)); ?>"><?php echo (int) $total_pages; ?></a>
+                    <?php endif; ?>
+                    <?php if ($paged < $total_pages) : ?>
+                        <a class="button" href="<?php echo esc_url($page_link($paged + 1)); ?>">Weiter &rarr;</a>
+                    <?php endif; ?>
+                    <span class="description">Seite <?php echo (int) $paged; ?> von <?php echo (int) $total_pages; ?> (<?php echo (int) $total_items; ?> Bewerbungen insgesamt)</span>
+                </div>
+            <?php endif; ?>
         </div>
         <?php
     }
@@ -1337,6 +1676,21 @@ class MC_Bewerbungen_Safe_Plugin {
                             </p>
                         </td>
                     </tr>
+                    <tr>
+                        <th><label for="whitelist_autocheck_enabled">Automatische tägliche Prüfung</label></th>
+                        <td>
+                            <label>
+                                <input type="checkbox" id="whitelist_autocheck_enabled" name="whitelist_autocheck_enabled" value="1" <?php checked($settings['whitelist_autocheck_enabled'], '1'); ?>>
+                                Ja, einmal täglich automatisch per WP-Cron alle offenen Whitelist-Status prüfen
+                            </label>
+                            <p class="description">
+                                Führt automatisch dieselbe Prüfung aus wie der Button „Alle offenen Whitelist-Status jetzt
+                                prüfen" weiter unten – damit muss niemand daran denken, offene Fälle (z. B. nach einer
+                                Namenskorrektur oder einer manuellen Freischaltung am Server-Panel) von Hand nachzuprüfen.
+                                Deaktivieren, falls das nicht gewünscht ist.
+                            </p>
+                        </td>
+                    </tr>
                 </table>
 
                 <h3>Eigene Texte für die Backend-Anzeige (optional)</h3>
@@ -1374,14 +1728,26 @@ class MC_Bewerbungen_Safe_Plugin {
             </form>
 
             <div class="card" style="max-width:640px;margin-top:20px;padding:16px 20px;">
-                <h2>Massenprüfung (einmalig, z. B. nach Neuinstallation)</h2>
+                <h2>Massenprüfung (manuell oder automatisch täglich)</h2>
                 <p class="description">
                     Prüft alle angenommenen Bewerbungen, deren Whitelist-Status noch nicht als erfolgreich bestätigt ist
                     (genau die, bei denen aktuell „🔁 Zur Whitelist hinzufügen"/„🔎 Whitelist-Status prüfen" erscheint), und
                     aktualisiert ihren Status – vorrangig über die lokale whitelist.json, sonst über den Webhook. Praktisch
-                    z. B. direkt nach dem Eintragen des Pfads zur whitelist.json oben, damit nicht jede Bewerbung einzeln
-                    geöffnet werden muss.
+                    z. B. direkt nach einer Neuinstallation oder dem Eintragen des Pfads zur whitelist.json oben, damit
+                    nicht jede Bewerbung einzeln geöffnet werden muss. Läuft zusätzlich automatisch einmal täglich, sofern
+                    oben aktiviert.
                 </p>
+                <?php
+                $last_check = get_option('mc_bewerbungen_whitelist_last_check');
+                if (is_array($last_check) && !empty($last_check['time'])) :
+                ?>
+                    <p class="description">
+                        Letzter Prüflauf: <strong><?php echo esc_html($last_check['time']); ?></strong> –
+                        <?php echo (int) $last_check['total']; ?> geprüft, davon <?php echo (int) $last_check['success']; ?> erfolgreich.
+                    </p>
+                <?php else : ?>
+                    <p class="description">Bisher noch kein Prüflauf durchgeführt.</p>
+                <?php endif; ?>
                 <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" onsubmit="return confirm('Alle angenommenen Bewerbungen ohne bestätigten Whitelist-Erfolg jetzt prüfen? Das kann je nach Anzahl etwas dauern.');">
                     <?php wp_nonce_field('mc_bulk_check', 'mc_bulk_check_nonce'); ?>
                     <input type="hidden" name="action" value="mc_bewerbung_bulk_check">
@@ -1428,6 +1794,7 @@ class MC_Bewerbungen_Safe_Plugin {
             'webhook_url' => isset($_POST['webhook_url']) ? esc_url_raw(wp_unslash($_POST['webhook_url'])) : '',
             'webhook_secret' => isset($_POST['webhook_secret']) ? sanitize_text_field(wp_unslash($_POST['webhook_secret'])) : '',
             'whitelist_json_path' => isset($_POST['whitelist_json_path']) ? trim(sanitize_text_field(wp_unslash($_POST['whitelist_json_path']))) : '',
+            'whitelist_autocheck_enabled' => isset($_POST['whitelist_autocheck_enabled']) ? '1' : '0',
             'webhook_success_text' => isset($_POST['webhook_success_text']) ? trim(sanitize_text_field(wp_unslash($_POST['webhook_success_text']))) : '',
             'webhook_failed_text' => isset($_POST['webhook_failed_text']) ? trim(sanitize_text_field(wp_unslash($_POST['webhook_failed_text']))) : '',
             'webhook_warning_text' => isset($_POST['webhook_warning_text']) ? trim(sanitize_text_field(wp_unslash($_POST['webhook_warning_text']))) : '',
@@ -1476,157 +1843,7 @@ class MC_Bewerbungen_Safe_Plugin {
     }
 
     private function call_whitelist_webhook($application, $action = 'add') {
-        $settings = $this->get_settings();
-        $command = $this->webhook_command($application, $action);
-
-        if (empty($settings['webhook_url'])) {
-            return array(
-                'success' => null,
-                'message' => 'Kein Webhook eingerichtet.',
-            );
-        }
-
-        $payload = array(
-            'secret' => $settings['webhook_secret'],
-            'action' => $action,
-            'minecraft_name' => $application->minecraft_name,
-            'real_name' => isset($application->real_name) ? $application->real_name : '',
-            'discord_name' => isset($application->discord_name) ? $application->discord_name : '',
-            'edition' => $application->edition,
-            'command' => $command,
-        );
-
-        $response = wp_remote_post($settings['webhook_url'], array(
-            'timeout' => 15,
-            'headers' => array(
-                'Content-Type' => 'application/json',
-            ),
-            'body' => wp_json_encode($payload),
-        ));
-
-        if (is_wp_error($response)) {
-            return array(
-                'success' => false,
-                'message' => 'Verbindungsfehler: ' . $response->get_error_message(),
-            );
-        }
-
-        $code = (int) wp_remote_retrieve_response_code($response);
-        $raw_body = trim(wp_remote_retrieve_body($response));
-
-        // Antwort auswerten – egal ob HTTP 2xx oder ein Fehlercode wie 500:
-        // Immer zuerst versuchen, ein sauberes JSON-Feld (success/ok/status/message) zu lesen,
-        // statt den rohen Antwort-Text (mit {}, "", etc.) direkt anzuzeigen.
-        $interpreted = $this->interpret_webhook_response($raw_body);
-        $display_text = $interpreted['text'] !== null ? $interpreted['text'] : '';
-
-        if (($code < 200 || $code >= 300) && $interpreted['success'] !== true) {
-            return array(
-                'success' => false,
-                'message' => $display_text !== '' ? $display_text : ('HTTP ' . $code),
-            );
-        }
-
-        if ($interpreted['success'] === true) {
-            return array(
-                'success' => true,
-                'message' => $display_text !== '' ? $display_text : 'Erfolgreich ausgeführt.',
-            );
-        }
-
-        if ($interpreted['success'] === false) {
-            return array(
-                'success' => false,
-                'message' => $display_text !== '' ? $display_text : 'Fehler laut Server-Antwort.',
-            );
-        }
-
-        return array(
-            'success' => 'warning',
-            'message' => $display_text !== '' ? $display_text : 'Antwort nicht eindeutig.',
-        );
-    }
-
-    /**
-     * Wertet die Rohantwort des Whitelist-Webhooks aus und liefert ein sauberes Ergebnis:
-     * - 'success': true = Erfolg erkannt, false = Fehler erkannt, null = nicht eindeutig
-     * - 'text': eine saubere, kurze Anzeige-Nachricht (nie rohes JSON mit {}/"")
-     *
-     * Erkennt sowohl JSON-Antworten (Felder success/ok/status + message/output/error/reason)
-     * als auch Klartext-Antworten wie "Unknown player" oder "Added NAME to the whitelist".
-     */
-    private function interpret_webhook_response($raw_body) {
-        $result = array('success' => null, 'text' => null);
-
-        if ($raw_body === '') {
-            return $result;
-        }
-
-        $decoded = json_decode($raw_body, true);
-
-        if (is_array($decoded)) {
-            if (array_key_exists('success', $decoded)) {
-                $result['success'] = (bool) $decoded['success'];
-            } elseif (array_key_exists('ok', $decoded)) {
-                $result['success'] = (bool) $decoded['ok'];
-            } elseif (isset($decoded['status']) && is_string($decoded['status'])) {
-                $status = strtolower($decoded['status']);
-                if (in_array($status, array('ok', 'success', 'done', 'whitelisted'), true)) {
-                    $result['success'] = true;
-                } elseif (in_array($status, array('failed', 'error', 'fail'), true)) {
-                    $result['success'] = false;
-                }
-            }
-
-            foreach (array('message', 'output', 'error', 'reason') as $key) {
-                if (isset($decoded[$key]) && is_string($decoded[$key]) && trim($decoded[$key]) !== '') {
-                    $result['text'] = trim($decoded[$key]);
-                    break;
-                }
-            }
-
-            if ($result['text'] !== null) {
-                return $result;
-            }
-        }
-
-        // Kein verwertbares JSON (oder JSON ohne Textfeld) – Klartext-Antwort verwenden
-        $clean = trim(wp_strip_all_tags($raw_body));
-        $result['text'] = $clean !== '' ? $clean : null;
-
-        if ($result['success'] === null && $result['text'] !== null) {
-            $failure_phrases = array(
-                'unknown player', 'unbekannter spieler', 'does not exist', 'existiert nicht',
-                'not found', 'nicht gefunden', 'no such player', 'kein spieler gefunden',
-                'invalid player', 'ungültiger spieler', 'error', 'fehler', 'failed', 'fehlgeschlagen',
-                "couldn't find", 'could not find', "can't find", 'cannot find', 'can not find',
-                'unable to find', 'no such profile', 'no profile', 'profile not found',
-                'kein profil gefunden', 'konnte nicht gefunden werden',
-            );
-
-            foreach ($failure_phrases as $phrase) {
-                if (preg_match('/\b' . preg_quote($phrase, '/') . '\b/i', $result['text'])) {
-                    $result['success'] = false;
-                    break;
-                }
-            }
-
-            if ($result['success'] === null) {
-                $success_phrases = array(
-                    'added .* to the whitelist', 'zur whitelist hinzugefügt', 'hinzugefügt',
-                    'whitelisted', 'erfolgreich',
-                );
-
-                foreach ($success_phrases as $phrase) {
-                    if (preg_match('/' . $phrase . '/i', $result['text'])) {
-                        $result['success'] = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        return $result;
+        return MCB_Whitelist_Support::call_webhook($this->get_settings(), $application, $action);
     }
 
     public function handle_delete_action() {
@@ -1882,33 +2099,7 @@ class MC_Bewerbungen_Safe_Plugin {
      * hinterlegt), sonst ein Array mit 'success' (true/false/null) und 'message'.
      */
     private function read_local_whitelist_status($application) {
-        $settings = $this->get_settings();
-        $path = trim($settings['whitelist_json_path']);
-
-        if ($path === '') {
-            return null;
-        }
-
-        if (!is_readable($path)) {
-            return array('success' => null, 'message' => 'Lokale whitelist.json nicht lesbar (Pfad prüfen): ' . $path);
-        }
-
-        $raw = file_get_contents($path);
-        $data = json_decode((string) $raw, true);
-
-        if (!is_array($data)) {
-            return array('success' => null, 'message' => 'Lokale whitelist.json enthält kein gültiges JSON.');
-        }
-
-        $expected_name = $application->edition === 'bedrock' ? '.' . $application->minecraft_name : $application->minecraft_name;
-
-        foreach ($data as $entry) {
-            if (is_array($entry) && isset($entry['name']) && strcasecmp((string) $entry['name'], $expected_name) === 0) {
-                return array('success' => true, 'message' => 'Laut lokaler whitelist.json aktuell gelistet (als "' . $expected_name . '").');
-            }
-        }
-
-        return array('success' => false, 'message' => 'Laut lokaler whitelist.json aktuell NICHT gelistet.');
+        return MCB_Whitelist_Support::read_local_whitelist_status($this->get_settings(), $application);
     }
 
     /**
@@ -1975,48 +2166,25 @@ class MC_Bewerbungen_Safe_Plugin {
      * aus. Gibt ein Array mit 'success' ('1'/'0'/'w'/'') und 'message' zurück.
      */
     private function resolve_whitelist_check($application) {
-        $local = $this->read_local_whitelist_status($application);
+        $result = MCB_Whitelist_Support::resolve_check($this->get_settings(), $application);
 
-        if ($local !== null && $local['success'] !== null) {
-            return array('message' => $local['message'], 'success' => $local['success'] ? '1' : '0');
-        }
-
-        $webhook = $this->call_whitelist_webhook($application, 'check');
-        $message = $webhook['message'];
-        $success = $webhook['success'] === true
-            ? '1'
-            : ($webhook['success'] === false
-                ? '0'
-                : ($webhook['success'] === 'warning' ? 'w' : ''));
-
-        if ($local !== null && $success === '') {
-            // Weder lokale Datei noch Webhook lieferten ein eindeutiges Ergebnis:
-            // beide Meldungen zusammen anzeigen, damit die Ursache erkennbar bleibt.
-            $message = $local['message'] . ($message !== '' ? ' / ' . $message : '');
-            $success = 'w';
-        }
-
-        return array('message' => $message, 'success' => $success);
+        return array(
+            'message' => $result['message'],
+            'success' => MCB_Whitelist_Support::success_to_code($result['success']),
+        );
     }
 
     /**
-     * Massenprüfung: geht einmalig alle angenommenen Bewerbungen ohne bestätigten
-     * Whitelist-Erfolg durch und aktualisiert deren Status (siehe
-     * resolve_whitelist_check()). Gedacht für den Einstieg nach einer
-     * Neuinstallation oder nachdem der Pfad zur lokalen whitelist.json
-     * eingetragen wurde, damit nicht jede Bewerbung einzeln geprüft werden muss.
+     * Geht alle angenommenen Bewerbungen ohne bestätigten Whitelist-Erfolg durch
+     * und aktualisiert deren Status (siehe resolve_whitelist_check()). Gemeinsam
+     * genutzt vom manuellen Massenprüfung-Button (handle_bulk_check_action()) und
+     * der täglichen automatischen Prüfung per WP-Cron (run_scheduled_whitelist_check()).
+     * Gibt ein Array mit 'total' (Anzahl geprüfter Bewerbungen) und 'success'
+     * (davon jetzt als erfolgreich markiert) zurück.
      */
-    public function handle_bulk_check_action() {
-        if (!current_user_can('manage_options')) {
-            wp_die('Keine Berechtigung.');
-        }
-
-        if (!isset($_POST['mc_bulk_check_nonce']) || !wp_verify_nonce($_POST['mc_bulk_check_nonce'], 'mc_bulk_check')) {
-            wp_die('Sicherheitsprüfung fehlgeschlagen.');
-        }
-
+    private function run_bulk_whitelist_check() {
         if (!$this->table_exists()) {
-            wp_die('Datenbanktabelle fehlt.');
+            return array('total' => 0, 'success' => 0);
         }
 
         global $wpdb;
@@ -2047,11 +2215,68 @@ class MC_Bewerbungen_Safe_Plugin {
             }
         }
 
+        return array('total' => $total, 'success' => $now_success);
+    }
+
+    /**
+     * Massenprüfung per Button in den Einstellungen: geht einmalig alle
+     * angenommenen Bewerbungen ohne bestätigten Whitelist-Erfolg durch. Gedacht
+     * für den Einstieg nach einer Neuinstallation oder nachdem der Pfad zur
+     * lokalen whitelist.json eingetragen wurde, damit nicht jede Bewerbung
+     * einzeln geprüft werden muss.
+     */
+    public function handle_bulk_check_action() {
+        if (!current_user_can('manage_options')) {
+            wp_die('Keine Berechtigung.');
+        }
+
+        if (!isset($_POST['mc_bulk_check_nonce']) || !wp_verify_nonce($_POST['mc_bulk_check_nonce'], 'mc_bulk_check')) {
+            wp_die('Sicherheitsprüfung fehlgeschlagen.');
+        }
+
+        if (!$this->table_exists()) {
+            wp_die('Datenbanktabelle fehlt.');
+        }
+
+        $counts = $this->run_bulk_whitelist_check();
+        $this->save_last_autocheck_run($counts);
+
         wp_safe_redirect(add_query_arg(
-            array('bulk_checked' => 1, 'bulk_total' => $total, 'bulk_success' => $now_success),
+            array('bulk_checked' => 1, 'bulk_total' => $counts['total'], 'bulk_success' => $counts['success']),
             admin_url('admin.php?page=minecraft-bewerbungen-settings')
         ));
         exit;
+    }
+
+    /**
+     * Wird täglich per WP-Cron ausgeführt (siehe Registrierung im Konstruktor),
+     * sofern die Einstellung "whitelist_autocheck_enabled" aktiviert ist. Führt
+     * dieselbe Massenprüfung wie der manuelle Button aus, damit offene
+     * Whitelist-Freischaltungen (z. B. nach einem zwischenzeitlich korrigierten
+     * Ingame-Namen oder einer manuellen Freischaltung am Server-Panel) auch ohne
+     * Zutun eines Admins irgendwann erkannt werden.
+     */
+    public function run_scheduled_whitelist_check() {
+        $settings = $this->get_settings();
+        if ($settings['whitelist_autocheck_enabled'] !== '1') {
+            return;
+        }
+
+        $counts = $this->run_bulk_whitelist_check();
+        $this->save_last_autocheck_run($counts);
+    }
+
+    /**
+     * Speichert Zeitpunkt und Ergebnis des letzten Prüflaufs (manuell oder per
+     * Cron) in einer Option, damit er auf der Einstellungsseite angezeigt
+     * werden kann.
+     */
+    private function save_last_autocheck_run($counts) {
+        update_option('mc_bewerbungen_whitelist_last_check', array(
+            'time' => current_time('mysql'),
+            'total' => (int) $counts['total'],
+            'success' => (int) $counts['success'],
+        ), false);
     }
 
     /**
@@ -2410,15 +2635,7 @@ final class MCB_Frontend_Portal {
             }
             if ($action === 'check_whitelist') {
                 if ($app->status !== 'accepted' || $app->webhook_success === '1') $this->redirect(array('view'=>$id,'mcb_error'=>'permission'));
-                $local = $this->read_local_whitelist_status($app);
-                if ($local !== null && $local['success'] !== null) {
-                    $result = array('success'=>$local['success'] ? '1' : '0', 'result'=>$local['message']);
-                } else {
-                    $result = $this->send_whitelist($app, 'check');
-                    if ($local !== null && $result['success'] === '') {
-                        $result = array('success'=>'w', 'result'=>$local['message'] . ($result['result'] !== '' ? ' / ' . $result['result'] : ''));
-                    }
-                }
+                $result = $this->resolve_whitelist_check($app);
                 $wpdb->update($this->applications_table, array(
                     'webhook_success'=>$result['success'], 'webhook_result'=>$result['result'],
                 ), array('id'=>$id), array('%s','%s'), array('%d'));
@@ -2440,15 +2657,7 @@ final class MCB_Frontend_Portal {
     }
 
     private function settings() {
-        return wp_parse_args(get_option($this->settings_option, array()), array(
-            'accepted_subject'=>'Deine Bewerbung wurde angenommen',
-            'accepted_message'=>"Hallo {minecraft_name},\n\ndeine Bewerbung wurde angenommen.\n\nDein Serverteam",
-            'rejected_subject'=>'Deine Bewerbung wurde abgelehnt',
-            'rejected_message'=>"Hallo {minecraft_name},\n\ndeine Bewerbung wurde abgelehnt.\n\nDein Serverteam",
-            'from_name'=>'','from_email'=>'','webhook_url'=>'','webhook_secret'=>'',
-            'webhook_success_text'=>'','webhook_failed_text'=>'','webhook_warning_text'=>'',
-            'whitelist_json_path'=>''
-        ));
+        return MCB_Whitelist_Support::get_settings();
     }
 
     private function send_status_email($app, $status) {
@@ -2463,147 +2672,38 @@ final class MCB_Frontend_Portal {
     }
 
     private function webhook_command($app, $action = 'add') {
-        $verb = $app->edition === 'bedrock' ? 'fwhitelist' : 'whitelist';
-        return $verb . ' ' . $action . ' ' . $app->minecraft_name;
-    }
-
-    /**
-     * Wertet die Rohantwort des Whitelist-Webhooks aus und liefert ein sauberes Ergebnis
-     * (success: true/false/null, text: saubere Kurzmeldung), statt die rohe JSON-Antwort
-     * unverändert anzuzeigen. Spiegelt die Logik aus dem Haupt-Plugin.
-     */
-    private function interpret_webhook_response($raw_body) {
-        $result = array('success' => null, 'text' => null);
-        if ($raw_body === '') return $result;
-
-        $decoded = json_decode($raw_body, true);
-
-        if (is_array($decoded)) {
-            if (array_key_exists('success', $decoded)) {
-                $result['success'] = (bool) $decoded['success'];
-            } elseif (array_key_exists('ok', $decoded)) {
-                $result['success'] = (bool) $decoded['ok'];
-            } elseif (isset($decoded['status']) && is_string($decoded['status'])) {
-                $status = strtolower($decoded['status']);
-                if (in_array($status, array('ok', 'success', 'done', 'whitelisted'), true)) {
-                    $result['success'] = true;
-                } elseif (in_array($status, array('failed', 'error', 'fail'), true)) {
-                    $result['success'] = false;
-                }
-            }
-
-            foreach (array('message', 'output', 'error', 'reason') as $key) {
-                if (isset($decoded[$key]) && is_string($decoded[$key]) && trim($decoded[$key]) !== '') {
-                    $result['text'] = trim($decoded[$key]);
-                    break;
-                }
-            }
-
-            if ($result['text'] !== null) return $result;
-        }
-
-        $clean = trim(wp_strip_all_tags($raw_body));
-        $result['text'] = $clean !== '' ? $clean : null;
-
-        if ($result['success'] === null && $result['text'] !== null) {
-            $failure_phrases = array(
-                'unknown player', 'unbekannter spieler', 'does not exist', 'existiert nicht',
-                'not found', 'nicht gefunden', 'no such player', 'kein spieler gefunden',
-                'invalid player', 'ungültiger spieler', 'error', 'fehler', 'failed', 'fehlgeschlagen',
-                "couldn't find", 'could not find', "can't find", 'cannot find', 'can not find',
-                'unable to find', 'no such profile', 'no profile', 'profile not found',
-                'kein profil gefunden', 'konnte nicht gefunden werden',
-            );
-
-            foreach ($failure_phrases as $phrase) {
-                if (preg_match('/\b' . preg_quote($phrase, '/') . '\b/i', $result['text'])) {
-                    $result['success'] = false;
-                    break;
-                }
-            }
-
-            if ($result['success'] === null) {
-                $success_phrases = array(
-                    'added .* to the whitelist', 'zur whitelist hinzugefügt', 'hinzugefügt',
-                    'whitelisted', 'erfolgreich',
-                );
-
-                foreach ($success_phrases as $phrase) {
-                    if (preg_match('/' . $phrase . '/i', $result['text'])) {
-                        $result['success'] = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        return $result;
+        return MCB_Whitelist_Support::webhook_command($app, $action);
     }
 
     /**
      * Liest den Whitelist-Status direkt aus der lokalen whitelist.json (nur wenn
      * WordPress auf demselben Server läuft und der Pfad in den Einstellungen
-     * hinterlegt ist). Bedrock-Spieler (Geyser/Floodgate) landen mit vorangestelltem
-     * "." vor dem Namen in derselben Datei - das wird berücksichtigt. Siehe
-     * Gegenstück in MC_Bewerbungen_Safe_Plugin für Details.
+     * hinterlegt ist). Siehe Gegenstück in MC_Bewerbungen_Safe_Plugin für Details.
      * Gibt null zurück, wenn nicht anwendbar (kein Pfad hinterlegt).
      */
     private function read_local_whitelist_status($app) {
-        $s = $this->settings();
-        $path = trim($s['whitelist_json_path']);
-        if ($path === '') return null;
-
-        if (!is_readable($path)) {
-            return array('success' => null, 'message' => 'Lokale whitelist.json nicht lesbar (Pfad prüfen): ' . $path);
-        }
-
-        $data = json_decode((string) file_get_contents($path), true);
-        if (!is_array($data)) {
-            return array('success' => null, 'message' => 'Lokale whitelist.json enthält kein gültiges JSON.');
-        }
-
-        $expected_name = $app->edition === 'bedrock' ? '.' . $app->minecraft_name : $app->minecraft_name;
-
-        foreach ($data as $entry) {
-            if (is_array($entry) && isset($entry['name']) && strcasecmp((string) $entry['name'], $expected_name) === 0) {
-                return array('success' => true, 'message' => 'Laut lokaler whitelist.json aktuell gelistet (als "' . $expected_name . '").');
-            }
-        }
-
-        return array('success' => false, 'message' => 'Laut lokaler whitelist.json aktuell NICHT gelistet.');
+        return MCB_Whitelist_Support::read_local_whitelist_status($this->settings(), $app);
     }
 
     private function send_whitelist($app, $action) {
-        $s = $this->settings();
-        if (empty($s['webhook_url'])) return array('success'=>'','result'=>'Kein Webhook eingerichtet.');
-        $command = $this->webhook_command($app, $action);
-        $response = wp_remote_post($s['webhook_url'], array('timeout'=>15,'headers'=>array('Content-Type'=>'application/json'),'body'=>wp_json_encode(array(
-            'secret'=>$s['webhook_secret'],'action'=>$action,'command'=>$command,'minecraft_name'=>$app->minecraft_name,
-            'real_name'=>$app->real_name,'discord_name'=>$app->discord_name,'edition'=>$app->edition
-        ))));
+        $result = MCB_Whitelist_Support::call_webhook($this->settings(), $app, $action);
+        return array(
+            'success' => MCB_Whitelist_Support::success_to_code($result['success']),
+            'result' => $result['message'],
+        );
+    }
 
-        if (is_wp_error($response)) {
-            return array('success'=>'0','result'=>'Verbindungsfehler: ' . $response->get_error_message());
-        }
-
-        $code = (int) wp_remote_retrieve_response_code($response);
-        $raw_body = trim((string) wp_remote_retrieve_body($response));
-        $interpreted = $this->interpret_webhook_response($raw_body);
-        $text = $interpreted['text'] !== null ? $interpreted['text'] : '';
-
-        if (($code < 200 || $code >= 300) && $interpreted['success'] !== true) {
-            return array('success'=>'0','result'=>$text !== '' ? $text : ('HTTP ' . $code));
-        }
-
-        if ($interpreted['success'] === true) {
-            return array('success'=>'1','result'=>$text !== '' ? $text : 'Erfolgreich ausgeführt.');
-        }
-
-        if ($interpreted['success'] === false) {
-            return array('success'=>'0','result'=>$text !== '' ? $text : 'Fehler laut Server-Antwort.');
-        }
-
-        return array('success'=>'w','result'=>$text !== '' ? $text : 'Antwort nicht eindeutig.');
+    /**
+     * Ermittelt den Whitelist-Status einer angenommenen Bewerbung (lokale
+     * whitelist.json, sonst Webhook-Aktion "check"), ohne einen Add/Remove-Befehl
+     * auszuführen. Siehe Gegenstück in MC_Bewerbungen_Safe_Plugin für Details.
+     */
+    private function resolve_whitelist_check($app) {
+        $result = MCB_Whitelist_Support::resolve_check($this->settings(), $app);
+        return array(
+            'success' => MCB_Whitelist_Support::success_to_code($result['success']),
+            'result' => $result['message'],
+        );
     }
 
     /**
@@ -2732,6 +2832,9 @@ final class MCB_Frontend_Portal {
         $status_filter = sanitize_key(wp_unslash($_GET['mcb_status'] ?? ''));
         if (!in_array($status_filter, array('pending','accepted','rejected'), true)) $status_filter = '';
 
+        $per_page = 20;
+        $page_num = isset($_GET['mcb_page']) ? max(1, absint($_GET['mcb_page'])) : 1;
+
         $where = array(); $params = array();
         if ($search !== '') {
             $like = '%'.$wpdb->esc_like($search).'%';
@@ -2739,8 +2842,16 @@ final class MCB_Frontend_Portal {
             array_push($params, $like, $like, $like, $like, $like);
         }
         if ($status_filter !== '') { $where[] = 'status = %s'; $params[] = $status_filter; }
-        $sql = "SELECT * FROM {$this->applications_table}" . ($where ? ' WHERE ' . implode(' AND ', $where) : '') . ' ORDER BY created_at DESC';
-        $rows = $params ? $wpdb->get_results($wpdb->prepare($sql, ...$params)) : $wpdb->get_results($sql);
+        $where_sql = $where ? ' WHERE ' . implode(' AND ', $where) : '';
+
+        $total_items = (int) ($params
+            ? $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM {$this->applications_table}{$where_sql}", $params))
+            : $wpdb->get_var("SELECT COUNT(*) FROM {$this->applications_table}{$where_sql}"));
+        $total_pages = max(1, (int) ceil($total_items / $per_page));
+        $page_num = min($page_num, $total_pages);
+
+        $sql = "SELECT * FROM {$this->applications_table}{$where_sql} ORDER BY created_at DESC LIMIT %d OFFSET %d";
+        $rows = $wpdb->get_results($wpdb->prepare($sql, array_merge($params, array($per_page, ($page_num - 1) * $per_page))));
 
         $counts=$wpdb->get_results("SELECT status,COUNT(*) amount FROM {$this->applications_table} GROUP BY status",OBJECT_K); $count=function($s)use($counts){return isset($counts[$s])?(int)$counts[$s]->amount:0;};
         echo '<div class="mcb-grid">';
@@ -2754,7 +2865,36 @@ final class MCB_Frontend_Portal {
         echo '<table class="mcb-table"><thead><tr><th>Minecraft</th><th>Name</th><th>Status</th><th>Whitelist</th><th>Notiz</th><th>Bearbeitet von</th><th>Datum</th><th></th></tr></thead><tbody>';
         if (!$rows) echo '<tr><td colspan="8">Keine Bewerbungen gefunden.</td></tr>';
         foreach ($rows as $r) echo '<tr><td data-label="Minecraft"><strong>'.esc_html($r->minecraft_name).'</strong></td><td data-label="Name">'.esc_html($r->real_name ?: '–').'</td><td data-label="Status">'.esc_html($this->esc_status($r->status)).'</td><td data-label="Whitelist">'.$this->render_webhook_status($r).'</td><td data-label="Notiz">'.$this->note_preview_html($r->admin_note, $r->note_author ?? '', $r->note_updated_at ?? '').'</td><td data-label="Bearbeitet von">'.(!empty($r->decided_by) ? esc_html($r->decided_by) : '<span class="mcb-muted">–</span>').'</td><td data-label="Datum">'.esc_html($r->created_at).'</td><td><a class="mcb-btn secondary" href="'.esc_url($this->portal_url(array('view'=>$r->id))).'">Öffnen</a></td></tr>';
-        echo '</tbody></table></div></div>'; return ob_get_clean();
+        echo '</tbody></table>';
+
+        if ($total_pages > 1) {
+            $page_link = function ($p) use ($search, $status_filter) {
+                return $this->portal_url(array('mcb_s' => $search, 'mcb_status' => $status_filter, 'mcb_page' => $p));
+            };
+            $window_start = max(1, $page_num - 2);
+            $window_end = min($total_pages, $page_num + 2);
+
+            echo '<div style="margin-top:14px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;">';
+            if ($page_num > 1) echo '<a class="mcb-btn secondary" href="'.esc_url($page_link($page_num - 1)).'">&larr; Zurück</a>';
+            if ($window_start > 1) {
+                echo '<a class="mcb-btn secondary" href="'.esc_url($page_link(1)).'">1</a>';
+                if ($window_start > 2) echo '<span>…</span>';
+            }
+            for ($p = $window_start; $p <= $window_end; $p++) {
+                echo $p === $page_num
+                    ? '<span class="mcb-btn" style="pointer-events:none;">'.(int) $p.'</span>'
+                    : '<a class="mcb-btn secondary" href="'.esc_url($page_link($p)).'">'.(int) $p.'</a>';
+            }
+            if ($window_end < $total_pages) {
+                if ($window_end < $total_pages - 1) echo '<span>…</span>';
+                echo '<a class="mcb-btn secondary" href="'.esc_url($page_link($total_pages)).'">'.(int) $total_pages.'</a>';
+            }
+            if ($page_num < $total_pages) echo '<a class="mcb-btn secondary" href="'.esc_url($page_link($page_num + 1)).'">Weiter &rarr;</a>';
+            echo '<span class="mcb-muted">Seite '.(int) $page_num.' von '.(int) $total_pages.' ('.(int) $total_items.' Bewerbungen insgesamt)</span>';
+            echo '</div>';
+        }
+
+        echo '</div></div>'; return ob_get_clean();
     }
 
     /**
