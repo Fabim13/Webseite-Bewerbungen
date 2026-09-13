@@ -2,7 +2,7 @@
 /*
 Plugin Name: Minecraft Bewerbungen
 Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
-Version: 3.12.0
+Version: 3.13.0
 Author: Serverteam
 Requires at least: 5.8
 Requires PHP: 7.2
@@ -24,6 +24,107 @@ if (!defined('ABSPATH')) {
 final class MCB_Whitelist_Support {
 
     const OPTION_NAME = 'mc_bewerbungen_safe_settings';
+
+    public static function responses_table() {
+        global $wpdb;
+        return $wpdb->prefix . 'mc_bewerbungen_responses';
+    }
+
+    /**
+     * Legt die Protokoll-Tabelle für gesehene Whitelist-Rückmeldungen an
+     * (dbDelta ist idempotent, kann gefahrlos mehrfach aufgerufen werden -
+     * wird von beiden Plugin-Klassen bei der Aktivierung aufgerufen).
+     */
+    public static function install_responses_table() {
+        global $wpdb;
+        require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+        $charset_collate = $wpdb->get_charset_collate();
+        $table = self::responses_table();
+
+        dbDelta("CREATE TABLE {$table} (
+            id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+            edition varchar(20) NOT NULL DEFAULT '',
+            action varchar(20) NOT NULL DEFAULT '',
+            source varchar(20) NOT NULL DEFAULT '',
+            success varchar(10) NOT NULL DEFAULT '',
+            text_hash char(32) NOT NULL,
+            example_text text NOT NULL,
+            occurrences bigint(20) unsigned NOT NULL DEFAULT 1,
+            first_seen datetime NOT NULL,
+            last_seen datetime NOT NULL,
+            PRIMARY KEY (id),
+            UNIQUE KEY pattern (edition,action,source,text_hash)
+        ) $charset_collate;");
+    }
+
+    /**
+     * Ersetzt den Spielernamen und Zeitstempel-artige Fragmente durch feste
+     * Platzhalter, damit gleiche Meldungsmuster unterschiedlicher Bewerbungen
+     * (die sich nur im Namen/Zeitpunkt unterscheiden) im Protokoll zu einem
+     * Eintrag zusammengefasst werden, statt die Tabelle mit quasi-eindeutigen
+     * Texten vollzumüllen.
+     */
+    private static function normalize_response_text($text, $minecraft_name) {
+        $text = trim((string) $text);
+
+        if ($minecraft_name !== '') {
+            $text = str_ireplace($minecraft_name, '{name}', $text);
+        }
+
+        $text = preg_replace('/\[\d{1,2}:\d{2}:\d{2}[^\]]*\]/', '[{time}]', $text);
+        $text = preg_replace('/\s+/', ' ', $text);
+
+        return trim($text);
+    }
+
+    /**
+     * Hält jede unterschiedliche Whitelist-Rückmeldung (Webhook oder
+     * Server-Log) fest - normalisiert und dedupliziert, mit Zähler sowie
+     * erstem/letztem Auftreten. Dient als Übersicht, welche Formulierungen der
+     * Root-Server tatsächlich verwendet, um die Erfolgs-/Fehler-Erkennung
+     * gezielt nachschärfen zu können, statt auf Zuruf zu raten.
+     */
+    public static function log_response($application, $action, $source, $raw_text, $success_code) {
+        $raw_text = trim((string) $raw_text);
+        if ($raw_text === '') {
+            return;
+        }
+
+        global $wpdb;
+        $table = self::responses_table();
+        $edition = isset($application->edition) ? $application->edition : '';
+        $normalized = self::normalize_response_text($raw_text, isset($application->minecraft_name) ? $application->minecraft_name : '');
+        if ($normalized === '') {
+            return;
+        }
+        $hash = md5($normalized);
+        $now = current_time('mysql');
+
+        $existing_id = $wpdb->get_var($wpdb->prepare(
+            "SELECT id FROM {$table} WHERE edition = %s AND action = %s AND source = %s AND text_hash = %s",
+            $edition, $action, $source, $hash
+        ));
+
+        if ($existing_id) {
+            $wpdb->query($wpdb->prepare(
+                "UPDATE {$table} SET occurrences = occurrences + 1, last_seen = %s, success = %s WHERE id = %d",
+                $now, $success_code, (int) $existing_id
+            ));
+            return;
+        }
+
+        $wpdb->insert($table, array(
+            'edition' => $edition,
+            'action' => $action,
+            'source' => $source,
+            'success' => $success_code,
+            'text_hash' => $hash,
+            'example_text' => $normalized,
+            'occurrences' => 1,
+            'first_seen' => $now,
+            'last_seen' => $now,
+        ), array('%s', '%s', '%s', '%s', '%s', '%s', '%d', '%s', '%s'));
+    }
 
     public static function get_settings() {
         $defaults = array(
@@ -258,7 +359,7 @@ final class MCB_Whitelist_Support {
      * eindeutiges Ergebnis), sonst ein Array mit 'success' (true/false) und
      * 'message'.
      */
-    public static function read_command_log_result($settings, $size_before) {
+    public static function read_command_log_result($settings, $application, $action, $size_before) {
         $path = trim($settings['server_log_path']);
 
         if ($path === '' || $size_before === null || !is_readable($path)) {
@@ -288,6 +389,7 @@ final class MCB_Whitelist_Support {
         }
 
         $interpreted = self::interpret_webhook_response($new_content);
+        self::log_response($application, $action, 'log', $new_content, self::success_to_code($interpreted['success']));
 
         if ($interpreted['success'] === null) {
             return null;
@@ -328,7 +430,9 @@ final class MCB_Whitelist_Support {
         ));
 
         if (is_wp_error($response)) {
-            return array('success' => false, 'message' => 'Verbindungsfehler: ' . $response->get_error_message());
+            $message = 'Verbindungsfehler: ' . $response->get_error_message();
+            self::log_response($application, $action, 'webhook', $message, '0');
+            return array('success' => false, 'message' => $message);
         }
 
         $code = (int) wp_remote_retrieve_response_code($response);
@@ -339,6 +443,10 @@ final class MCB_Whitelist_Support {
         // statt den rohen Antwort-Text (mit {}, "", etc.) direkt anzuzeigen.
         $interpreted = self::interpret_webhook_response($raw_body);
         $display_text = $interpreted['text'] !== null ? $interpreted['text'] : '';
+
+        if ($raw_body !== '') {
+            self::log_response($application, $action, 'webhook', $raw_body, self::success_to_code($interpreted['success']));
+        }
 
         if (($code < 200 || $code >= 300) && $interpreted['success'] !== true) {
             return array('success' => false, 'message' => $display_text !== '' ? $display_text : ('HTTP ' . $code));
@@ -441,7 +549,7 @@ final class MCB_Whitelist_Support {
             return $webhook;
         }
 
-        $log_result = self::read_command_log_result($settings, $log_size_before);
+        $log_result = self::read_command_log_result($settings, $application, $action, $log_size_before);
         if ($log_result !== null) {
             // Das Log ist die verlässlichste Quelle für die tatsächliche
             // Server-Antwort - ersetzt die (ggf. leere/unvollständige)
@@ -567,6 +675,8 @@ class MC_Bewerbungen_Safe_Plugin {
         require_once ABSPATH . 'wp-admin/includes/upgrade.php';
         dbDelta($sql);
 
+        MCB_Whitelist_Support::install_responses_table();
+
         $this->maybe_schedule_whitelist_cron();
     }
 
@@ -583,6 +693,12 @@ class MC_Bewerbungen_Safe_Plugin {
     public function maybe_schedule_whitelist_cron() {
         if (!wp_next_scheduled(self::WHITELIST_CRON_HOOK)) {
             wp_schedule_event(time(), 'daily', self::WHITELIST_CRON_HOOK);
+        }
+
+        global $wpdb;
+        $responses_table = MCB_Whitelist_Support::responses_table();
+        if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $responses_table)) !== $responses_table) {
+            MCB_Whitelist_Support::install_responses_table();
         }
     }
 
@@ -1307,6 +1423,98 @@ class MC_Bewerbungen_Safe_Plugin {
             'minecraft-bewerbungen-settings',
             array($this, 'render_settings_page')
         );
+
+        add_submenu_page(
+            'minecraft-bewerbungen',
+            'Antwort-Protokoll',
+            'Antwort-Protokoll',
+            'manage_options',
+            'minecraft-bewerbungen-responses',
+            array($this, 'render_responses_page')
+        );
+    }
+
+    /**
+     * Übersicht aller bisher gesehenen, unterschiedlichen Whitelist-Rückmeldungen
+     * (Webhook und Server-Log), normalisiert und dedupliziert mit Zähler - siehe
+     * MCB_Whitelist_Support::log_response(). Dient als Nachschlagewerk, welche
+     * Formulierungen der Root-Server tatsächlich verwendet, um die Erfolgs-/
+     * Fehler-Erkennung gezielt auswerten und nachschärfen zu können.
+     */
+    public function render_responses_page() {
+        if (!current_user_can('manage_options')) {
+            wp_die('Keine Berechtigung.');
+        }
+
+        global $wpdb;
+        $table = MCB_Whitelist_Support::responses_table();
+
+        if (isset($_POST['mc_responses_clear']) && check_admin_referer('mc_responses_clear')) {
+            $wpdb->query("TRUNCATE TABLE {$table}");
+            echo '<div class="notice notice-success is-dismissible"><p>Protokoll geleert.</p></div>';
+        }
+
+        $exists = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $table)) === $table;
+        $rows = $exists
+            ? $wpdb->get_results("SELECT * FROM {$table} ORDER BY last_seen DESC")
+            : array();
+
+        $badge = function ($success) {
+            if ($success === '1') return '<span style="display:inline-block;padding:2px 8px;border-radius:10px;background:#dff5e3;border:1px solid #46b450;color:#0d4f1a;font-size:12px;">✅ Erfolgreich</span>';
+            if ($success === '0') return '<span style="display:inline-block;padding:2px 8px;border-radius:10px;background:#f8d7da;border:1px solid #dc3232;color:#842029;font-size:12px;">❌ Fehlgeschlagen</span>';
+            if ($success === 'w') return '<span style="display:inline-block;padding:2px 8px;border-radius:10px;background:#fcf0cf;border:1px solid #dba617;color:#7a5b00;font-size:12px;">⚠️ Unklar</span>';
+            return '<span style="display:inline-block;padding:2px 8px;border-radius:10px;background:#f0f0f1;border:1px solid #c3c4c7;color:#50575e;font-size:12px;">– Keine</span>';
+        };
+        ?>
+        <div class="wrap">
+            <h1>Antwort-Protokoll</h1>
+            <p class="description" style="max-width:780px;">
+                Hält jede unterschiedliche Rückmeldung fest, die das Plugin bisher von eurem Root-Server-Webhook bzw. aus der
+                Server-Log-Datei bekommen hat (Spielername und Zeitstempel werden dabei durch Platzhalter ersetzt, damit
+                gleiche Formulierungen zu einem Eintrag zusammengefasst werden). Damit lässt sich auf einen Blick sehen,
+                welche Formulierungen euer Server tatsächlich verwendet und ob sie korrekt als Erfolg/Fehlschlag erkannt
+                werden - hilfreich, um die Erkennung gezielt nachzuschärfen, statt auf Zuruf zu raten.
+            </p>
+
+            <?php if (empty($rows)) : ?>
+                <p>Noch keine Rückmeldungen protokolliert.</p>
+            <?php else : ?>
+                <table class="widefat fixed striped">
+                    <thead>
+                        <tr>
+                            <th>Muster</th>
+                            <th>Edition</th>
+                            <th>Aktion</th>
+                            <th>Quelle</th>
+                            <th>Ergebnis</th>
+                            <th>Häufigkeit</th>
+                            <th>Zuerst gesehen</th>
+                            <th>Zuletzt gesehen</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <?php foreach ($rows as $row) : ?>
+                            <tr>
+                                <td style="white-space:normal;word-break:break-word;max-width:420px;"><code><?php echo esc_html($row->example_text); ?></code></td>
+                                <td><?php echo esc_html($row->edition === 'bedrock' ? 'Bedrock' : 'Java'); ?></td>
+                                <td><?php echo esc_html($row->action); ?></td>
+                                <td><?php echo esc_html($row->source === 'log' ? 'Server-Log' : 'Webhook'); ?></td>
+                                <td><?php echo $badge($row->success); ?></td>
+                                <td><?php echo (int) $row->occurrences; ?></td>
+                                <td><?php echo esc_html($row->first_seen); ?></td>
+                                <td><?php echo esc_html($row->last_seen); ?></td>
+                            </tr>
+                        <?php endforeach; ?>
+                    </tbody>
+                </table>
+
+                <form method="post" style="margin-top:16px;" onsubmit="return confirm('Protokoll wirklich vollständig leeren?');">
+                    <?php wp_nonce_field('mc_responses_clear'); ?>
+                    <button class="button" type="submit" name="mc_responses_clear" value="1">Protokoll leeren</button>
+                </form>
+            <?php endif; ?>
+        </div>
+        <?php
     }
 
     public function render_admin_page() {
@@ -2732,6 +2940,8 @@ final class MCB_Frontend_Portal {
     public function activate() {
         global $wpdb;
         require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+
+        MCB_Whitelist_Support::install_responses_table();
 
         $page_id = (int) get_option($this->page_option, 0);
         if (!$page_id || get_post_status($page_id) === false) {
