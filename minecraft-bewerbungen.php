@@ -2,7 +2,7 @@
 /*
 Plugin Name: Minecraft Bewerbungen
 Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
-Version: 3.5.0
+Version: 3.6.0
 Author: Serverteam
 Requires at least: 5.8
 Requires PHP: 7.2
@@ -131,6 +131,7 @@ class MC_Bewerbungen_Safe_Plugin {
             'webhook_success_text' => '',
             'webhook_failed_text' => '',
             'webhook_warning_text' => '',
+            'whitelist_json_path' => '',
             'accepted_subject' => 'Deine Bewerbung wurde angenommen',
             'accepted_message' => "Hallo {minecraft_name},\n\nvielen Dank für deine Bewerbung. Du wurdest angenommen.\n\nViel Spaß auf dem Server!\n\nDein Serverteam",
             'rejected_subject' => 'Deine Bewerbung wurde abgelehnt',
@@ -1308,6 +1309,20 @@ class MC_Bewerbungen_Safe_Plugin {
                             <p class="description">Muss später exakt mit dem Secret auf dem Root-Server übereinstimmen.</p>
                         </td>
                     </tr>
+                    <tr>
+                        <th><label for="whitelist_json_path">Pfad zur lokalen whitelist.json (optional)</label></th>
+                        <td>
+                            <input class="regular-text" type="text" id="whitelist_json_path" name="whitelist_json_path" value="<?php echo esc_attr($settings['whitelist_json_path']); ?>" placeholder="/var/opt/minecraft/crafty/crafty-4/servers/&lt;server-id&gt;/whitelist.json">
+                            <p class="description">
+                                Nur ausfüllen, wenn WordPress auf demselben Server läuft und diese Datei lesen kann (z. B. bei
+                                Crafty Controller). Wird für „🔎 Whitelist-Status prüfen" bei <strong>Java</strong>-Bewerbungen dann
+                                anstelle des Webhooks direkt ausgelesen – zuverlässiger, weil unabhängig davon, ob der Root-Server
+                                die Aktion <code>"check"</code> unterstützt. Deckt auch den Fall ab, dass ein Spieler direkt am
+                                Server-Panel whitelistet wurde. Für Bedrock-Bewerbungen (fwhitelist) wird weiterhin der Webhook
+                                verwendet, da das Dateiformat dort abweicht.
+                            </p>
+                        </td>
+                    </tr>
                 </table>
 
                 <h3>Eigene Texte für die Backend-Anzeige (optional)</h3>
@@ -1382,6 +1397,7 @@ class MC_Bewerbungen_Safe_Plugin {
             'rejected_message' => isset($_POST['rejected_message']) ? sanitize_textarea_field(wp_unslash($_POST['rejected_message'])) : '',
             'webhook_url' => isset($_POST['webhook_url']) ? esc_url_raw(wp_unslash($_POST['webhook_url'])) : '',
             'webhook_secret' => isset($_POST['webhook_secret']) ? sanitize_text_field(wp_unslash($_POST['webhook_secret'])) : '',
+            'whitelist_json_path' => isset($_POST['whitelist_json_path']) ? trim(sanitize_text_field(wp_unslash($_POST['whitelist_json_path']))) : '',
             'webhook_success_text' => isset($_POST['webhook_success_text']) ? trim(sanitize_text_field(wp_unslash($_POST['webhook_success_text']))) : '',
             'webhook_failed_text' => isset($_POST['webhook_failed_text']) ? trim(sanitize_text_field(wp_unslash($_POST['webhook_failed_text']))) : '',
             'webhook_warning_text' => isset($_POST['webhook_warning_text']) ? trim(sanitize_text_field(wp_unslash($_POST['webhook_warning_text']))) : '',
@@ -1822,11 +1838,56 @@ class MC_Bewerbungen_Safe_Plugin {
     }
 
     /**
-     * Fragt beim Root-Server nur den aktuellen Whitelist-Status ab (Aktion "check",
-     * führt keinen Add/Remove-Befehl aus), statt blind erneut "add" zu senden. Deckt
-     * den Fall ab, dass ein Spieler direkt am Server-Panel freigeschaltet wurde -
-     * unterstützt das Root-Server-Skript "check" nicht, bleibt das Ergebnis wie zuvor
-     * unklar und es kann stattdessen manuell bestätigt werden.
+     * Liest den Whitelist-Status direkt aus der lokalen whitelist.json (nur wenn
+     * WordPress auf demselben Server läuft und der Pfad in den Einstellungen
+     * hinterlegt ist). Zuverlässiger als der Webhook, weil unabhängig davon, ob
+     * das Root-Server-Skript die Aktion "check" unterstützt, und deckt auch den
+     * Fall ab, dass ein Spieler direkt am Server-Panel whitelistet wurde.
+     *
+     * Gibt null zurück, wenn diese Prüfung nicht anwendbar ist (kein Pfad
+     * hinterlegt, oder Bedrock - dort weicht das Dateiformat ab), sonst ein Array
+     * mit 'success' (true/false/null) und 'message'.
+     */
+    private function read_local_whitelist_status($application) {
+        if ($application->edition !== 'java') {
+            return null;
+        }
+
+        $settings = $this->get_settings();
+        $path = trim($settings['whitelist_json_path']);
+
+        if ($path === '') {
+            return null;
+        }
+
+        if (!is_readable($path)) {
+            return array('success' => null, 'message' => 'Lokale whitelist.json nicht lesbar (Pfad prüfen): ' . $path);
+        }
+
+        $raw = file_get_contents($path);
+        $data = json_decode((string) $raw, true);
+
+        if (!is_array($data)) {
+            return array('success' => null, 'message' => 'Lokale whitelist.json enthält kein gültiges JSON.');
+        }
+
+        foreach ($data as $entry) {
+            if (is_array($entry) && isset($entry['name']) && strcasecmp((string) $entry['name'], $application->minecraft_name) === 0) {
+                return array('success' => true, 'message' => 'Laut lokaler whitelist.json aktuell gelistet.');
+            }
+        }
+
+        return array('success' => false, 'message' => 'Laut lokaler whitelist.json aktuell NICHT gelistet.');
+    }
+
+    /**
+     * Fragt den aktuellen Whitelist-Status ab, ohne einen Add/Remove-Befehl
+     * auszuführen - statt blind erneut "add" zu senden. Nutzt bei Java-Bewerbungen
+     * vorrangig die lokale whitelist.json (siehe read_local_whitelist_status()),
+     * sonst die Webhook-Aktion "check" beim Root-Server. Deckt den Fall ab, dass
+     * ein Spieler direkt am Server-Panel freigeschaltet wurde - liefert weder die
+     * lokale Datei noch der Webhook ein eindeutiges Ergebnis, kann der Status
+     * stattdessen manuell bestätigt werden.
      */
     public function handle_whitelist_check_action() {
         if (!current_user_can('manage_options')) {
@@ -1858,17 +1919,32 @@ class MC_Bewerbungen_Safe_Plugin {
             exit;
         }
 
-        $webhook = $this->call_whitelist_webhook($application, 'check');
-        $webhook_success = $webhook['success'] === true
-            ? '1'
-            : ($webhook['success'] === false
-                ? '0'
-                : ($webhook['success'] === 'warning' ? 'w' : ''));
+        $local = $this->read_local_whitelist_status($application);
+
+        if ($local !== null && $local['success'] !== null) {
+            $result_message = $local['message'];
+            $webhook_success = $local['success'] ? '1' : '0';
+        } else {
+            $webhook = $this->call_whitelist_webhook($application, 'check');
+            $result_message = $webhook['message'];
+            $webhook_success = $webhook['success'] === true
+                ? '1'
+                : ($webhook['success'] === false
+                    ? '0'
+                    : ($webhook['success'] === 'warning' ? 'w' : ''));
+
+            if ($local !== null && $webhook_success === '') {
+                // Weder lokale Datei noch Webhook lieferten ein eindeutiges Ergebnis:
+                // beide Meldungen zusammen anzeigen, damit die Ursache erkennbar bleibt.
+                $result_message = $local['message'] . ($result_message !== '' ? ' / ' . $result_message : '');
+                $webhook_success = 'w';
+            }
+        }
 
         $wpdb->update(
             $this->table_name,
             array(
-                'webhook_result' => $webhook['message'],
+                'webhook_result' => $result_message,
                 'webhook_success' => $webhook_success,
             ),
             array('id' => $id),
@@ -2236,9 +2312,17 @@ final class MCB_Frontend_Portal {
             }
             if ($action === 'check_whitelist') {
                 if ($app->status !== 'accepted' || $app->webhook_success === '1') $this->redirect(array('view'=>$id,'mcb_error'=>'permission'));
-                $webhook = $this->send_whitelist($app, 'check');
+                $local = $this->read_local_whitelist_status($app);
+                if ($local !== null && $local['success'] !== null) {
+                    $result = array('success'=>$local['success'] ? '1' : '0', 'result'=>$local['message']);
+                } else {
+                    $result = $this->send_whitelist($app, 'check');
+                    if ($local !== null && $result['success'] === '') {
+                        $result = array('success'=>'w', 'result'=>$local['message'] . ($result['result'] !== '' ? ' / ' . $result['result'] : ''));
+                    }
+                }
                 $wpdb->update($this->applications_table, array(
-                    'webhook_success'=>$webhook['success'], 'webhook_result'=>$webhook['result'],
+                    'webhook_success'=>$result['success'], 'webhook_result'=>$result['result'],
                 ), array('id'=>$id), array('%s','%s'), array('%d'));
                 $this->redirect(array('view'=>$id,'mcb_notice'=>'checked'));
             }
@@ -2264,7 +2348,8 @@ final class MCB_Frontend_Portal {
             'rejected_subject'=>'Deine Bewerbung wurde abgelehnt',
             'rejected_message'=>"Hallo {minecraft_name},\n\ndeine Bewerbung wurde abgelehnt.\n\nDein Serverteam",
             'from_name'=>'','from_email'=>'','webhook_url'=>'','webhook_secret'=>'',
-            'webhook_success_text'=>'','webhook_failed_text'=>'','webhook_warning_text'=>''
+            'webhook_success_text'=>'','webhook_failed_text'=>'','webhook_warning_text'=>'',
+            'whitelist_json_path'=>''
         ));
     }
 
@@ -2355,6 +2440,37 @@ final class MCB_Frontend_Portal {
         }
 
         return $result;
+    }
+
+    /**
+     * Liest den Whitelist-Status direkt aus der lokalen whitelist.json (nur wenn
+     * WordPress auf demselben Server läuft und der Pfad in den Einstellungen
+     * hinterlegt ist). Siehe Gegenstück in MC_Bewerbungen_Safe_Plugin für Details.
+     * Gibt null zurück, wenn nicht anwendbar (kein Pfad, oder Bedrock).
+     */
+    private function read_local_whitelist_status($app) {
+        if ($app->edition !== 'java') return null;
+
+        $s = $this->settings();
+        $path = trim($s['whitelist_json_path']);
+        if ($path === '') return null;
+
+        if (!is_readable($path)) {
+            return array('success' => null, 'message' => 'Lokale whitelist.json nicht lesbar (Pfad prüfen): ' . $path);
+        }
+
+        $data = json_decode((string) file_get_contents($path), true);
+        if (!is_array($data)) {
+            return array('success' => null, 'message' => 'Lokale whitelist.json enthält kein gültiges JSON.');
+        }
+
+        foreach ($data as $entry) {
+            if (is_array($entry) && isset($entry['name']) && strcasecmp((string) $entry['name'], $app->minecraft_name) === 0) {
+                return array('success' => true, 'message' => 'Laut lokaler whitelist.json aktuell gelistet.');
+            }
+        }
+
+        return array('success' => false, 'message' => 'Laut lokaler whitelist.json aktuell NICHT gelistet.');
     }
 
     private function send_whitelist($app, $action) {
