@@ -2,7 +2,7 @@
 /*
 Plugin Name: Minecraft Bewerbungen
 Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
-Version: 3.10.0
+Version: 3.11.0
 Author: Serverteam
 Requires at least: 5.8
 Requires PHP: 7.2
@@ -1247,43 +1247,43 @@ class MC_Bewerbungen_Safe_Plugin {
 
         $rows = array();
         $search = isset($_GET['s']) ? trim(sanitize_text_field(wp_unslash($_GET['s']))) : '';
+        $whitelist_filter = isset($_GET['whitelist_filter']) ? sanitize_key(wp_unslash($_GET['whitelist_filter'])) : '';
+        if (!in_array($whitelist_filter, array('success', 'failed'), true)) {
+            $whitelist_filter = '';
+        }
         $per_page = 20;
         $paged = isset($_GET['paged']) ? max(1, absint($_GET['paged'])) : 1;
         $total_items = 0;
         $total_pages = 1;
 
         if ($this->table_exists()) {
+            $where_parts = array();
+            $params = array();
+
             if ($search !== '') {
                 $like = '%' . $wpdb->esc_like($search) . '%';
-                $where = "WHERE minecraft_name LIKE %s
-                        OR real_name LIKE %s
-                        OR discord_name LIKE %s
-                        OR email LIKE %s
-                        OR age LIKE %s
-                        OR admin_note LIKE %s";
-                $like_args = array($like, $like, $like, $like, $like, $like);
-
-                $total_items = (int) $wpdb->get_var($wpdb->prepare(
-                    "SELECT COUNT(*) FROM {$this->table_name} {$where}",
-                    $like_args
-                ));
-                $total_pages = max(1, (int) ceil($total_items / $per_page));
-                $paged = min($paged, $total_pages);
-
-                $rows = $wpdb->get_results($wpdb->prepare(
-                    "SELECT * FROM {$this->table_name} {$where} ORDER BY created_at DESC LIMIT %d OFFSET %d",
-                    array_merge($like_args, array($per_page, ($paged - 1) * $per_page))
-                ));
-            } else {
-                $total_items = (int) $wpdb->get_var("SELECT COUNT(*) FROM {$this->table_name}");
-                $total_pages = max(1, (int) ceil($total_items / $per_page));
-                $paged = min($paged, $total_pages);
-
-                $rows = $wpdb->get_results($wpdb->prepare(
-                    "SELECT * FROM {$this->table_name} ORDER BY created_at DESC LIMIT %d OFFSET %d",
-                    $per_page, ($paged - 1) * $per_page
-                ));
+                $where_parts[] = '(minecraft_name LIKE %s OR real_name LIKE %s OR discord_name LIKE %s OR email LIKE %s OR age LIKE %s OR admin_note LIKE %s)';
+                array_push($params, $like, $like, $like, $like, $like, $like);
             }
+
+            if ($whitelist_filter === 'success') {
+                $where_parts[] = "status = 'accepted' AND webhook_success = '1'";
+            } elseif ($whitelist_filter === 'failed') {
+                $where_parts[] = "status = 'accepted' AND (webhook_success IS NULL OR webhook_success != '1')";
+            }
+
+            $where_sql = $where_parts ? ' WHERE ' . implode(' AND ', $where_parts) : '';
+
+            $total_items = (int) ($params
+                ? $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM {$this->table_name}{$where_sql}", $params))
+                : $wpdb->get_var("SELECT COUNT(*) FROM {$this->table_name}{$where_sql}"));
+            $total_pages = max(1, (int) ceil($total_items / $per_page));
+            $paged = min($paged, $total_pages);
+
+            $rows = $wpdb->get_results($wpdb->prepare(
+                "SELECT * FROM {$this->table_name}{$where_sql} ORDER BY created_at DESC LIMIT %d OFFSET %d",
+                array_merge($params, array($per_page, ($paged - 1) * $per_page))
+            ));
         }
 
         ?>
@@ -1298,17 +1298,42 @@ class MC_Bewerbungen_Safe_Plugin {
                 <div class="notice notice-error"><p>Die Datenbanktabelle fehlt. Bitte Plugin deaktivieren und wieder aktivieren.</p></div>
             <?php endif; ?>
 
-            <form method="get" style="margin:16px 0;max-width:520px;display:flex;gap:8px;align-items:center;">
+            <form method="get" style="margin:16px 0;max-width:700px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
                 <input type="hidden" name="page" value="minecraft-bewerbungen">
                 <input type="search" name="s" value="<?php echo esc_attr($search); ?>" placeholder="Suche: Minecraft-Name, echter Name, Discord-Name, E-Mail, Alter, Notiz" class="regular-text">
                 <button class="button button-primary" type="submit">Suchen</button>
-                <?php if ($search !== '') : ?>
+                <?php if ($search !== '' || $whitelist_filter !== '') : ?>
                     <a class="button" href="<?php echo esc_url(admin_url('admin.php?page=minecraft-bewerbungen')); ?>">Zurücksetzen</a>
                 <?php endif; ?>
             </form>
 
-            <?php if ($search !== '') : ?>
-                <p><?php echo esc_html(sprintf('%d Ergebnis(se) für "%s"', $total_items, $search)); ?></p>
+            <form method="get" style="margin:0 0 16px;display:flex;gap:8px;align-items:center;">
+                <input type="hidden" name="page" value="minecraft-bewerbungen">
+                <?php if ($search !== '') : ?>
+                    <input type="hidden" name="s" value="<?php echo esc_attr($search); ?>">
+                <?php endif; ?>
+                <label for="whitelist_filter">Whitelist-Status:</label>
+                <select id="whitelist_filter" name="whitelist_filter" onchange="this.form.submit()">
+                    <option value="" <?php selected($whitelist_filter, ''); ?>>Alle</option>
+                    <option value="success" <?php selected($whitelist_filter, 'success'); ?>>✅ Erfolgreich</option>
+                    <option value="failed" <?php selected($whitelist_filter, 'failed'); ?>>❌ Fehlgeschlagen / zu prüfen</option>
+                </select>
+                <noscript><button class="button" type="submit">Filtern</button></noscript>
+            </form>
+
+            <?php if ($search !== '' || $whitelist_filter !== '') : ?>
+                <p>
+                    <?php
+                    $filter_label = $whitelist_filter === 'success' ? '✅ Erfolgreich' : ($whitelist_filter === 'failed' ? '❌ Fehlgeschlagen / zu prüfen' : '');
+                    if ($search !== '' && $filter_label !== '') {
+                        echo esc_html(sprintf('%d Ergebnis(se) für "%s" mit Whitelist-Status "%s"', $total_items, $search, $filter_label));
+                    } elseif ($search !== '') {
+                        echo esc_html(sprintf('%d Ergebnis(se) für "%s"', $total_items, $search));
+                    } else {
+                        echo esc_html(sprintf('%d Ergebnis(se) mit Whitelist-Status "%s"', $total_items, $filter_label));
+                    }
+                    ?>
+                </p>
             <?php endif; ?>
 
             <p class="description" style="margin:0 0 12px;">Nur die wichtigsten Angaben werden hier angezeigt. Echter Name, Discord, Edition, Alter, E-Mail, Begründung und Notiz stehen auf der Detailseite (📋 Details).</p>
@@ -1465,8 +1490,11 @@ class MC_Bewerbungen_Safe_Plugin {
             </table>
 
             <?php if ($total_pages > 1) :
-                $page_link = function ($p) use ($search) {
-                    return admin_url('admin.php?page=minecraft-bewerbungen' . ($search !== '' ? '&s=' . urlencode($search) : '') . '&paged=' . $p);
+                $page_link = function ($p) use ($search, $whitelist_filter) {
+                    return admin_url('admin.php?page=minecraft-bewerbungen'
+                        . ($search !== '' ? '&s=' . urlencode($search) : '')
+                        . ($whitelist_filter !== '' ? '&whitelist_filter=' . urlencode($whitelist_filter) : '')
+                        . '&paged=' . $p);
                 };
                 $window_start = max(1, $paged - 2);
                 $window_end = min($total_pages, $paged + 2);
@@ -2967,6 +2995,8 @@ final class MCB_Frontend_Portal {
         $search = sanitize_text_field(wp_unslash($_GET['mcb_s'] ?? ''));
         $status_filter = sanitize_key(wp_unslash($_GET['mcb_status'] ?? ''));
         if (!in_array($status_filter, array('pending','accepted','rejected'), true)) $status_filter = '';
+        $whitelist_filter = sanitize_key(wp_unslash($_GET['mcb_whitelist'] ?? ''));
+        if (!in_array($whitelist_filter, array('success', 'failed'), true)) $whitelist_filter = '';
 
         $per_page = 20;
         $page_num = isset($_GET['mcb_page']) ? max(1, absint($_GET['mcb_page'])) : 1;
@@ -2978,6 +3008,11 @@ final class MCB_Frontend_Portal {
             array_push($params, $like, $like, $like, $like, $like);
         }
         if ($status_filter !== '') { $where[] = 'status = %s'; $params[] = $status_filter; }
+        if ($whitelist_filter === 'success') {
+            $where[] = "status = 'accepted' AND webhook_success = '1'";
+        } elseif ($whitelist_filter === 'failed') {
+            $where[] = "status = 'accepted' AND (webhook_success IS NULL OR webhook_success != '1')";
+        }
         $where_sql = $where ? ' WHERE ' . implode(' AND ', $where) : '';
 
         $total_items = (int) ($params
@@ -2997,15 +3032,26 @@ final class MCB_Frontend_Portal {
             echo '<a class="mcb-stat'.($active?' active':'').'" href="'.esc_url($url).'"><strong>'.$count($st).'</strong><br>'.$label.'</a>';
         }
         echo '</div><div class="mcb-card"><form method="get" class="mcb-search"><input type="hidden" name="mcb_status" value="'.esc_attr($status_filter).'"><input name="mcb_s" value="'.esc_attr($search).'" placeholder="Bewerbungen durchsuchen"><button class="mcb-btn">Suchen</button></form>';
-        if ($status_filter !== '') echo '<p class="mcb-muted">Gefiltert nach: <strong>'.esc_html($this->esc_status($status_filter)).'</strong> · <a href="'.esc_url($this->portal_url(array('mcb_s'=>$search))).'">Filter zurücksetzen</a></p>';
+        echo '<form method="get" style="display:flex;gap:8px;align-items:center;margin:0 0 15px;"><input type="hidden" name="mcb_status" value="'.esc_attr($status_filter).'"><input type="hidden" name="mcb_s" value="'.esc_attr($search).'"><label for="mcb_whitelist" class="mcb-muted">Whitelist-Status:</label><select id="mcb_whitelist" name="mcb_whitelist" onchange="this.form.submit()">'
+            .'<option value=""'.selected($whitelist_filter, '', false).'>Alle</option>'
+            .'<option value="success"'.selected($whitelist_filter, 'success', false).'>✅ Erfolgreich</option>'
+            .'<option value="failed"'.selected($whitelist_filter, 'failed', false).'>❌ Fehlgeschlagen / zu prüfen</option>'
+            .'</select><noscript><button class="mcb-btn secondary" type="submit">Filtern</button></noscript></form>';
+        if ($status_filter !== '' || $whitelist_filter !== '') {
+            $reset_url = $this->portal_url(array('mcb_s' => $search));
+            $filter_bits = array();
+            if ($status_filter !== '') $filter_bits[] = esc_html($this->esc_status($status_filter));
+            if ($whitelist_filter !== '') $filter_bits[] = $whitelist_filter === 'success' ? '✅ Erfolgreich' : '❌ Fehlgeschlagen / zu prüfen';
+            echo '<p class="mcb-muted">Gefiltert nach: <strong>'.implode(' · ', $filter_bits).'</strong> · <a href="'.esc_url($reset_url).'">Filter zurücksetzen</a></p>';
+        }
         echo '<table class="mcb-table"><thead><tr><th>Minecraft</th><th>Name</th><th>Status</th><th>Whitelist</th><th>Notiz</th><th>Bearbeitet von</th><th>Datum</th><th></th></tr></thead><tbody>';
         if (!$rows) echo '<tr><td colspan="8">Keine Bewerbungen gefunden.</td></tr>';
         foreach ($rows as $r) echo '<tr><td data-label="Minecraft"><strong>'.esc_html($r->minecraft_name).'</strong></td><td data-label="Name">'.esc_html($r->real_name ?: '–').'</td><td data-label="Status">'.esc_html($this->esc_status($r->status)).'</td><td data-label="Whitelist">'.$this->render_webhook_status($r).'</td><td data-label="Notiz">'.$this->note_preview_html($r->admin_note, $r->note_author ?? '', $r->note_updated_at ?? '').'</td><td data-label="Bearbeitet von">'.(!empty($r->decided_by) ? esc_html($r->decided_by) : '<span class="mcb-muted">–</span>').'</td><td data-label="Datum">'.esc_html($r->created_at).'</td><td><a class="mcb-btn secondary" href="'.esc_url($this->portal_url(array('view'=>$r->id))).'">Öffnen</a></td></tr>';
         echo '</tbody></table>';
 
         if ($total_pages > 1) {
-            $page_link = function ($p) use ($search, $status_filter) {
-                return $this->portal_url(array('mcb_s' => $search, 'mcb_status' => $status_filter, 'mcb_page' => $p));
+            $page_link = function ($p) use ($search, $status_filter, $whitelist_filter) {
+                return $this->portal_url(array('mcb_s' => $search, 'mcb_status' => $status_filter, 'mcb_whitelist' => $whitelist_filter, 'mcb_page' => $p));
             };
             $window_start = max(1, $page_num - 2);
             $window_end = min($total_pages, $page_num + 2);
