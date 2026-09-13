@@ -2,7 +2,7 @@
 /*
 Plugin Name: Minecraft Bewerbungen
 Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
-Version: 3.6.0
+Version: 3.6.1
 Author: Serverteam
 Requires at least: 5.8
 Requires PHP: 7.2
@@ -1315,11 +1315,12 @@ class MC_Bewerbungen_Safe_Plugin {
                             <input class="regular-text" type="text" id="whitelist_json_path" name="whitelist_json_path" value="<?php echo esc_attr($settings['whitelist_json_path']); ?>" placeholder="/var/opt/minecraft/crafty/crafty-4/servers/&lt;server-id&gt;/whitelist.json">
                             <p class="description">
                                 Nur ausfüllen, wenn WordPress auf demselben Server läuft und diese Datei lesen kann (z. B. bei
-                                Crafty Controller). Wird für „🔎 Whitelist-Status prüfen" bei <strong>Java</strong>-Bewerbungen dann
-                                anstelle des Webhooks direkt ausgelesen – zuverlässiger, weil unabhängig davon, ob der Root-Server
-                                die Aktion <code>"check"</code> unterstützt. Deckt auch den Fall ab, dass ein Spieler direkt am
-                                Server-Panel whitelistet wurde. Für Bedrock-Bewerbungen (fwhitelist) wird weiterhin der Webhook
-                                verwendet, da das Dateiformat dort abweicht.
+                                Crafty Controller). Wird für „🔎 Whitelist-Status prüfen" dann anstelle des Webhooks direkt
+                                ausgelesen – zuverlässiger, weil unabhängig davon, ob der Root-Server die Aktion
+                                <code>"check"</code> unterstützt. Deckt auch den Fall ab, dass ein Spieler direkt am Server-Panel
+                                whitelistet wurde. Gilt für <strong>Java und Bedrock</strong>: Bedrock-Spieler (Geyser/Floodgate)
+                                stehen in derselben Datei, aber mit vorangestelltem „.“ vor dem Namen – das prüft das Plugin
+                                automatisch mit.
                             </p>
                         </td>
                     </tr>
@@ -1844,15 +1845,14 @@ class MC_Bewerbungen_Safe_Plugin {
      * das Root-Server-Skript die Aktion "check" unterstützt, und deckt auch den
      * Fall ab, dass ein Spieler direkt am Server-Panel whitelistet wurde.
      *
+     * Bedrock-Spieler (per Geyser/Floodgate) landen in derselben whitelist.json,
+     * aber mit vorangestelltem Floodgate-Präfix "." vor dem Namen - das wird beim
+     * Abgleich berücksichtigt.
+     *
      * Gibt null zurück, wenn diese Prüfung nicht anwendbar ist (kein Pfad
-     * hinterlegt, oder Bedrock - dort weicht das Dateiformat ab), sonst ein Array
-     * mit 'success' (true/false/null) und 'message'.
+     * hinterlegt), sonst ein Array mit 'success' (true/false/null) und 'message'.
      */
     private function read_local_whitelist_status($application) {
-        if ($application->edition !== 'java') {
-            return null;
-        }
-
         $settings = $this->get_settings();
         $path = trim($settings['whitelist_json_path']);
 
@@ -1871,9 +1871,11 @@ class MC_Bewerbungen_Safe_Plugin {
             return array('success' => null, 'message' => 'Lokale whitelist.json enthält kein gültiges JSON.');
         }
 
+        $expected_name = $application->edition === 'bedrock' ? '.' . $application->minecraft_name : $application->minecraft_name;
+
         foreach ($data as $entry) {
-            if (is_array($entry) && isset($entry['name']) && strcasecmp((string) $entry['name'], $application->minecraft_name) === 0) {
-                return array('success' => true, 'message' => 'Laut lokaler whitelist.json aktuell gelistet.');
+            if (is_array($entry) && isset($entry['name']) && strcasecmp((string) $entry['name'], $expected_name) === 0) {
+                return array('success' => true, 'message' => 'Laut lokaler whitelist.json aktuell gelistet (als "' . $expected_name . '").');
             }
         }
 
@@ -1882,9 +1884,9 @@ class MC_Bewerbungen_Safe_Plugin {
 
     /**
      * Fragt den aktuellen Whitelist-Status ab, ohne einen Add/Remove-Befehl
-     * auszuführen - statt blind erneut "add" zu senden. Nutzt bei Java-Bewerbungen
-     * vorrangig die lokale whitelist.json (siehe read_local_whitelist_status()),
-     * sonst die Webhook-Aktion "check" beim Root-Server. Deckt den Fall ab, dass
+     * auszuführen - statt blind erneut "add" zu senden. Nutzt vorrangig die lokale
+     * whitelist.json (siehe read_local_whitelist_status(), gilt für Java und
+     * Bedrock), sonst die Webhook-Aktion "check" beim Root-Server. Deckt den Fall ab, dass
      * ein Spieler direkt am Server-Panel freigeschaltet wurde - liefert weder die
      * lokale Datei noch der Webhook ein eindeutiges Ergebnis, kann der Status
      * stattdessen manuell bestätigt werden.
@@ -2445,12 +2447,12 @@ final class MCB_Frontend_Portal {
     /**
      * Liest den Whitelist-Status direkt aus der lokalen whitelist.json (nur wenn
      * WordPress auf demselben Server läuft und der Pfad in den Einstellungen
-     * hinterlegt ist). Siehe Gegenstück in MC_Bewerbungen_Safe_Plugin für Details.
-     * Gibt null zurück, wenn nicht anwendbar (kein Pfad, oder Bedrock).
+     * hinterlegt ist). Bedrock-Spieler (Geyser/Floodgate) landen mit vorangestelltem
+     * "." vor dem Namen in derselben Datei - das wird berücksichtigt. Siehe
+     * Gegenstück in MC_Bewerbungen_Safe_Plugin für Details.
+     * Gibt null zurück, wenn nicht anwendbar (kein Pfad hinterlegt).
      */
     private function read_local_whitelist_status($app) {
-        if ($app->edition !== 'java') return null;
-
         $s = $this->settings();
         $path = trim($s['whitelist_json_path']);
         if ($path === '') return null;
@@ -2464,9 +2466,11 @@ final class MCB_Frontend_Portal {
             return array('success' => null, 'message' => 'Lokale whitelist.json enthält kein gültiges JSON.');
         }
 
+        $expected_name = $app->edition === 'bedrock' ? '.' . $app->minecraft_name : $app->minecraft_name;
+
         foreach ($data as $entry) {
-            if (is_array($entry) && isset($entry['name']) && strcasecmp((string) $entry['name'], $app->minecraft_name) === 0) {
-                return array('success' => true, 'message' => 'Laut lokaler whitelist.json aktuell gelistet.');
+            if (is_array($entry) && isset($entry['name']) && strcasecmp((string) $entry['name'], $expected_name) === 0) {
+                return array('success' => true, 'message' => 'Laut lokaler whitelist.json aktuell gelistet (als "' . $expected_name . '").');
             }
         }
 
