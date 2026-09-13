@@ -2,7 +2,7 @@
 /*
 Plugin Name: Minecraft Bewerbungen
 Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
-Version: 3.8.2
+Version: 3.9.0
 Author: Serverteam
 Requires at least: 5.8
 Requires PHP: 7.2
@@ -272,6 +272,51 @@ final class MCB_Whitelist_Support {
         }
 
         return $webhook;
+    }
+
+    /**
+     * Führt einen Add/Remove-Befehl über den Webhook aus und verifiziert das
+     * Ergebnis danach zusätzlich über die lokale whitelist.json, falls
+     * eingerichtet. Das ist nötig, weil viele Root-Server-Skripte nur melden,
+     * dass der Befehl technisch ausgeführt wurde (z. B. per RCON), nicht aber,
+     * ob Minecraft den Spieler dabei überhaupt gefunden hat - ein ungültiger
+     * Name kann so trotz "couldn't find player" im Server-Log als "Erfolg"
+     * durchgereicht werden. Die lokale Datei zeigt den tatsächlichen
+     * Serverzustand und ist deshalb maßgeblich, wenn sie verfügbar ist.
+     *
+     * Für alle anderen Aktionen (insbesondere "check") wird unverändert nur
+     * call_webhook() genutzt, da dort nichts auszuführen/verifizieren ist.
+     */
+    public static function execute_and_verify($settings, $application, $action = 'add') {
+        $webhook = self::call_webhook($settings, $application, $action);
+
+        if (!in_array($action, array('add', 'remove'), true)) {
+            return $webhook;
+        }
+
+        $local = self::read_local_whitelist_status($settings, $application);
+
+        if ($local === null || $local['success'] === null) {
+            // Keine lokale Verifizierung möglich (kein Pfad hinterlegt, Datei nicht
+            // lesbar oder kein gültiges JSON) - Webhook-Ergebnis unverändert übernehmen.
+            return $webhook;
+        }
+
+        $should_be_listed = ($action === 'add');
+
+        if ($local['success'] === $should_be_listed) {
+            // Lokale Datei bestätigt den gewünschten Zustand - das gilt als Erfolg,
+            // unabhängig davon, was der Webhook selbst gemeldet hat.
+            return array('success' => true, 'message' => $local['message']);
+        }
+
+        // Datei widerspricht dem Webhook-Ergebnis (z. B. Webhook meldet "Erfolg",
+        // der Spieler steht laut Datei aber nicht/weiterhin auf der Liste) - die
+        // Datei spiegelt den echten Serverzustand wider und ist deshalb maßgeblich.
+        return array(
+            'success' => false,
+            'message' => $local['message'] . ($webhook['message'] !== '' ? ' (Root-Server meldete: ' . $webhook['message'] . ')' : ''),
+        );
     }
 
     /**
@@ -1646,6 +1691,14 @@ class MC_Bewerbungen_Safe_Plugin {
                         Ist die Antwort nicht eindeutig zuordenbar, zeigt das Backend „⚠️ Bitte prüfen" an – dann lohnt sich ein Blick
                         auf die angezeigte Rohantwort unter dem Badge.
                     </p>
+                    <p>
+                        Ist oben ein Pfad zur lokalen whitelist.json hinterlegt, verlässt sich das Plugin bei „Annehmen",
+                        „Zur Whitelist hinzufügen" und „Von Whitelist entfernen" <strong>nicht blind auf die Webhook-Antwort</strong>:
+                        Direkt nach dem Befehl wird zusätzlich in dieser Datei nachgesehen, ob der Spieler tatsächlich (nicht
+                        mehr) gelistet ist, und das Ergebnis übernimmt Vorrang. Das fängt genau den Fall ab, dass ein
+                        Root-Server-Skript nur meldet "Befehl ausgeführt", ohne zu prüfen, ob Minecraft den Spieler dabei
+                        überhaupt gefunden hat.
+                    </p>
                 </div>
 
                 <table class="form-table">
@@ -1845,7 +1898,7 @@ class MC_Bewerbungen_Safe_Plugin {
     }
 
     private function call_whitelist_webhook($application, $action = 'add') {
-        return MCB_Whitelist_Support::call_webhook($this->get_settings(), $application, $action);
+        return MCB_Whitelist_Support::execute_and_verify($this->get_settings(), $application, $action);
     }
 
     public function handle_delete_action() {
@@ -2688,7 +2741,7 @@ final class MCB_Frontend_Portal {
     }
 
     private function send_whitelist($app, $action) {
-        $result = MCB_Whitelist_Support::call_webhook($this->settings(), $app, $action);
+        $result = MCB_Whitelist_Support::execute_and_verify($this->settings(), $app, $action);
         return array(
             'success' => MCB_Whitelist_Support::success_to_code($result['success']),
             'result' => $result['message'],
