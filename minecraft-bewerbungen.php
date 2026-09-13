@@ -2,7 +2,7 @@
 /*
 Plugin Name: Minecraft Bewerbungen
 Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
-Version: 3.3.1
+Version: 3.4.0
 Author: Serverteam
 Requires at least: 5.8
 Requires PHP: 7.2
@@ -32,6 +32,7 @@ class MC_Bewerbungen_Safe_Plugin {
         add_action('admin_post_mc_bewerbung_status', array($this, 'handle_status_action'));
         add_action('admin_post_mc_bewerbung_delete', array($this, 'handle_delete_action'));
         add_action('admin_post_mc_bewerbung_remove', array($this, 'handle_whitelist_remove_action'));
+        add_action('admin_post_mc_bewerbung_retry_whitelist', array($this, 'handle_whitelist_retry_action'));
         add_action('admin_post_mc_bewerbung_note', array($this, 'handle_note_save'));
         add_action('admin_post_mc_bewerbung_edit_name', array($this, 'handle_name_edit'));
         add_action('admin_post_mc_bewerbung_settings', array($this, 'handle_settings_save'));
@@ -322,6 +323,16 @@ class MC_Bewerbungen_Safe_Plugin {
                         <input type="hidden" name="new_status" value="rejected">
                         <input type="hidden" name="return_to" value="<?php echo esc_url($current_url); ?>">
                         <button class="button button-hero" type="submit" style="width:100%;">❌ Ablehnen + E-Mail</button>
+                    </form>
+                <?php elseif ($row->status === 'accepted' && isset($row->webhook_success) && $row->webhook_success !== '1') : ?>
+                    <p>Diese Bewerbung wurde angenommen, aber der Spieler wurde noch nicht erfolgreich zur Whitelist hinzugefügt (siehe Whitelist/Webhook oben). Ingame-Namen ggf. oben korrigieren und danach erneut senden.</p>
+
+                    <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" style="margin-bottom:12px;">
+                        <?php wp_nonce_field('mc_retry_' . $row->id, 'mc_retry_nonce'); ?>
+                        <input type="hidden" name="action" value="mc_bewerbung_retry_whitelist">
+                        <input type="hidden" name="application_id" value="<?php echo esc_attr($row->id); ?>">
+                        <input type="hidden" name="return_to" value="<?php echo esc_url($current_url); ?>">
+                        <button class="button button-primary button-hero" type="submit" style="width:100%;">🔁 Zur Whitelist hinzufügen</button>
                     </form>
                 <?php elseif ($row->status === 'accepted') : ?>
                     <p>Diese Bewerbung wurde angenommen und der Spieler zur Whitelist gesendet.</p>
@@ -979,6 +990,13 @@ class MC_Bewerbungen_Safe_Plugin {
                                             <input type="hidden" name="application_id" value="<?php echo esc_attr($row->id); ?>">
                                             <input type="hidden" name="new_status" value="rejected">
                                             <button class="button" type="submit">Ablehnen + E-Mail</button>
+                                        </form>
+                                    <?php elseif ($row->status === 'accepted' && isset($row->webhook_success) && $row->webhook_success !== '1') : ?>
+                                        <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+                                            <?php wp_nonce_field('mc_retry_' . $row->id, 'mc_retry_nonce'); ?>
+                                            <input type="hidden" name="action" value="mc_bewerbung_retry_whitelist">
+                                            <input type="hidden" name="application_id" value="<?php echo esc_attr($row->id); ?>">
+                                            <button class="button button-primary" type="submit">🔁 Zur Whitelist hinzufügen</button>
                                         </form>
                                     <?php elseif ($row->status === 'accepted') : ?>
                                         <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" onsubmit="return confirm('Spieler wirklich von der Whitelist entfernen?');">
@@ -1709,6 +1727,72 @@ class MC_Bewerbungen_Safe_Plugin {
     }
 
     /**
+     * Sendet den Whitelist-Add-Befehl für eine bereits angenommene Bewerbung erneut
+     * (z. B. nachdem der Ingame-Name korrigiert wurde, weil der Server beim ersten
+     * Versuch "couldn't find profile" o. ä. gemeldet hat). Der Status bleibt "accepted",
+     * es wird keine erneute Annahme-E-Mail verschickt - nur Whitelist-Ergebnis/-Zeitpunkt
+     * werden aktualisiert.
+     */
+    public function handle_whitelist_retry_action() {
+        if (!current_user_can('manage_options')) {
+            wp_die('Keine Berechtigung.');
+        }
+
+        $id = isset($_POST['application_id']) ? absint($_POST['application_id']) : 0;
+
+        if (!$id || !isset($_POST['mc_retry_nonce']) || !wp_verify_nonce($_POST['mc_retry_nonce'], 'mc_retry_' . $id)) {
+            wp_die('Sicherheitsprüfung fehlgeschlagen.');
+        }
+
+        if (!$this->table_exists()) {
+            wp_die('Datenbanktabelle fehlt.');
+        }
+
+        global $wpdb;
+
+        $application = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$this->table_name} WHERE id = %d", $id));
+
+        $fallback_url = admin_url('admin.php?page=minecraft-bewerbungen');
+        $redirect_url = $this->sanitize_return_url(
+            isset($_POST['return_to']) ? $_POST['return_to'] : '',
+            $fallback_url
+        );
+
+        if (!$application || $application->status !== 'accepted' || $application->webhook_success === '1') {
+            wp_safe_redirect($redirect_url);
+            exit;
+        }
+
+        $webhook = $this->call_whitelist_webhook($application, 'add');
+        $webhook_success = $webhook['success'] === true
+            ? '1'
+            : ($webhook['success'] === false
+                ? '0'
+                : ($webhook['success'] === 'warning' ? 'w' : ''));
+
+        $current_user = wp_get_current_user();
+        $decided_by = $current_user && $current_user->exists()
+            ? (($current_user->display_name !== '' ? $current_user->display_name : $current_user->user_login) . ' (Backend)')
+            : '';
+
+        $wpdb->update(
+            $this->table_name,
+            array(
+                'webhook_result' => $webhook['message'],
+                'webhook_success' => $webhook_success,
+                'decided_by' => $decided_by,
+                'decided_at' => current_time('mysql'),
+            ),
+            array('id' => $id),
+            array('%s', '%s', '%s', '%s'),
+            array('%d')
+        );
+
+        wp_safe_redirect($redirect_url);
+        exit;
+    }
+
+    /**
      * Speichert eine interne Admin-Notiz zu einer Bewerbung (nur im Backend sichtbar,
      * wird nie in E-Mails, Discord-Nachrichten oder dem Webhook-Payload verwendet).
      */
@@ -1938,7 +2022,7 @@ final class MCB_Frontend_Portal {
         $this->ensure_decision_columns();
 
         $id = absint($_POST['application_id'] ?? 0);
-        if (in_array($action, array('accept','reject','remove','note','delete','edit_name'), true)) {
+        if (in_array($action, array('accept','reject','remove','retry_whitelist','note','delete','edit_name'), true)) {
             $this->require_nonce('mcb_' . $action . '_' . $id);
             $app = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$this->applications_table} WHERE id=%d", $id));
             if (!$app) $this->redirect(array('mcb_error'=>'not_found'));
@@ -1997,6 +2081,15 @@ final class MCB_Frontend_Portal {
                     'decided_by'=>$user->display_name, 'decided_at'=>current_time('mysql')
                 ), array('id'=>$id), array('%s','%s','%s','%s','%s'), array('%d'));
                 $this->redirect(array('view'=>$id,'mcb_notice'=>'removed'));
+            }
+            if ($action === 'retry_whitelist') {
+                if ($app->status !== 'accepted' || $app->webhook_success === '1') $this->redirect(array('view'=>$id,'mcb_error'=>'permission'));
+                $webhook = $this->send_whitelist($app, 'add');
+                $wpdb->update($this->applications_table, array(
+                    'webhook_success'=>$webhook['success'], 'webhook_result'=>$webhook['result'],
+                    'decided_by'=>$user->display_name, 'decided_at'=>current_time('mysql')
+                ), array('id'=>$id), array('%s','%s','%s','%s'), array('%d'));
+                $this->redirect(array('view'=>$id,'mcb_notice'=>'retried'));
             }
         }
 
@@ -2215,7 +2308,7 @@ final class MCB_Frontend_Portal {
 
     private function notice() {
         $n = sanitize_key($_GET['mcb_notice'] ?? ''); $e = sanitize_key($_GET['mcb_error'] ?? '');
-        $ok = array('note'=>'Notiz gespeichert.','name'=>'Ingame-Name gespeichert.','accepted'=>'Bewerbung angenommen.','rejected'=>'Bewerbung abgelehnt.','removed'=>'Spieler von der Whitelist entfernt.','deleted'=>'Bewerbung gelöscht.');
+        $ok = array('note'=>'Notiz gespeichert.','name'=>'Ingame-Name gespeichert.','accepted'=>'Bewerbung angenommen.','rejected'=>'Bewerbung abgelehnt.','removed'=>'Spieler von der Whitelist entfernt.','deleted'=>'Bewerbung gelöscht.','retried'=>'Erneut zur Whitelist gesendet.');
         $bad = array('session'=>'Bitte über das Admin-Panel einloggen.','not_found'=>'Bewerbung nicht gefunden.','permission'=>'Keine Berechtigung.','reject_note_required'=>'Bitte vor dem Ablehnen eine Notiz/Begründung eingeben.','invalid_name'=>'Ungültiger Ingame-Name (Zeichen/Länge prüfen).');
         if ($n && isset($ok[$n])) return '<div class="mcb-notice">'.esc_html($ok[$n]).'</div>';
         if ($e && isset($bad[$e])) return '<div class="mcb-notice mcb-error">'.esc_html($bad[$e]).'</div>';
@@ -2250,7 +2343,8 @@ final class MCB_Frontend_Portal {
                 $this->action_form('accept',$app->id,'Annehmen + E-Mail','mcb-btn');
                 echo '<form method="post" style="width:100%;margin-top:8px;">'; wp_nonce_field('mcb_reject_'.$app->id,'mcb_nonce'); echo '<input type="hidden" name="mcb_action" value="reject"><input type="hidden" name="application_id" value="'.esc_attr($app->id).'"><div class="mcb-field"><label>Ablehnungsgrund (Pflichtfeld, wird als interne Notiz gespeichert)</label><textarea name="reject_note" rows="3" required placeholder="Warum wird abgelehnt?"></textarea></div><button class="mcb-btn secondary">Ablehnen + E-Mail</button></form>';
             }
-            if ($app->status === 'accepted') $this->action_form('remove',$app->id,'Von Whitelist entfernen','mcb-btn secondary');
+            if ($app->status === 'accepted' && $app->webhook_success !== '1') $this->action_form('retry_whitelist',$app->id,'🔁 Zur Whitelist hinzufügen','mcb-btn');
+            if ($app->status === 'accepted' && $app->webhook_success === '1') $this->action_form('remove',$app->id,'Von Whitelist entfernen','mcb-btn secondary');
             if ($user->role === 'admin') $this->action_form('delete',$app->id,'Dauerhaft löschen','mcb-btn danger',true);
             echo '</div><hr><p><strong>Webhook</strong></p>'.$this->render_webhook_status($app).'</div></aside></div></div>'; return ob_get_clean();
         }
