@@ -2,7 +2,7 @@
 /*
 Plugin Name: Minecraft Bewerbungen
 Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
-Version: 3.8.1
+Version: 3.8.2
 Author: Serverteam
 Requires at least: 5.8
 Requires PHP: 7.2
@@ -129,7 +129,8 @@ final class MCB_Whitelist_Support {
 
             if ($result['success'] === null) {
                 $success_phrases = array(
-                    'added .* to the whitelist', 'zur whitelist hinzugefügt', 'hinzugefügt',
+                    'added .* to the whitelist', 'has been added to the whitelist',
+                    'zur whitelist hinzugefügt', 'hinzugefügt',
                     'whitelisted', 'erfolgreich',
                 );
 
