@@ -2,7 +2,7 @@
 /*
 Plugin Name: Minecraft Bewerbungen
 Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
-Version: 3.13.1
+Version: 3.13.2
 Author: Serverteam
 Requires at least: 5.8
 Requires PHP: 7.2
@@ -781,7 +781,7 @@ class MC_Bewerbungen_Safe_Plugin {
         return MCB_Whitelist_Support::webhook_command($application, $action);
     }
 
-    private function render_webhook_status_cell($row) {
+    private function render_webhook_status_cell($row, $context = 'detail') {
         $webhook_attempted = in_array($row->status, array('accepted', 'removed'), true);
         $display_action = $row->status === 'removed' ? 'remove' : 'add';
         $command = $this->webhook_command($row, $display_action);
@@ -810,7 +810,7 @@ class MC_Bewerbungen_Safe_Plugin {
 
         $settings = $this->get_settings();
 
-        if ($settings['webhook_hide_message'] !== '1') {
+        if (!($context === 'list' && $settings['webhook_hide_message'] === '1')) {
             $raw_result = isset($row->webhook_result) ? $row->webhook_result : '';
 
             $override = '';
@@ -1742,7 +1742,7 @@ class MC_Bewerbungen_Safe_Plugin {
                                         echo '<span style="color:#c3c4c7;">–</span>';
                                     }
                                 ?></td>
-                                <td data-label="Whitelist/Webhook"><?php echo $this->render_webhook_status_cell($row); ?></td>
+                                <td data-label="Whitelist/Webhook"><?php echo $this->render_webhook_status_cell($row, 'list'); ?></td>
                                 <td data-label="Datum"><?php echo esc_html($row->created_at); ?></td>
                                 <td data-label="Aktion">
                                     <a class="button" href="<?php echo esc_url(admin_url('admin.php?page=minecraft-bewerbungen&view=' . $row->id)); ?>" style="display:block;text-align:center;margin-bottom:8px;">📋 Details</a>
@@ -2191,13 +2191,15 @@ class MC_Bewerbungen_Safe_Plugin {
                         <td>
                             <label>
                                 <input type="checkbox" id="webhook_hide_message" name="webhook_hide_message" value="1" <?php checked($settings['webhook_hide_message'], '1'); ?>>
-                                Ja, bei Whitelist-Status nur das Badge (✅/❌/⚠️) anzeigen, keinen Text darunter
+                                Ja, in der Übersichtsliste nur das Badge (✅/❌/⚠️) anzeigen, keinen Text darunter
                             </label>
                             <p class="description">
-                                Blendet die Kurzmeldung unter dem Badge komplett aus (weder Original-Antwort noch die unten
-                                eingestellten eigenen Texte) – überall dort, wo der Whitelist-Status angezeigt wird (Backend
-                                und Bewerbungspanel). Praktisch, wenn euer Root-Server-Skript unpassende oder verwirrende
-                                Texte mitschickt.
+                                Blendet die Kurzmeldung unter dem Badge nur in der <strong>Übersichtsliste</strong> aus (weder
+                                Original-Antwort noch die unten eingestellten eigenen Texte) – in Backend und
+                                Bewerbungspanel. Auf der <strong>Detailseite</strong> einer einzelnen Bewerbung bleibt der Text
+                                weiterhin sichtbar. Praktisch, wenn euer Root-Server-Skript unpassende oder verwirrende Texte
+                                mitschickt, die in der Liste stören, beim gezielten Prüfen einer Bewerbung aber hilfreich
+                                bleiben.
                             </p>
                         </td>
                     </tr>
@@ -3214,7 +3216,7 @@ final class MCB_Frontend_Portal {
      * Baut die Whitelist/Webhook-Anzeige (Befehl + farbiges Badge + Kurzmeldung)
      * für die Detailansicht, statt die Rohantwort unverändert auszugeben.
      */
-    private function render_webhook_status($app) {
+    private function render_webhook_status($app, $context = 'detail') {
         $attempted = in_array($app->status, array('accepted', 'removed'), true);
         $display_action = $app->status === 'removed' ? 'remove' : 'add';
         $command = $this->webhook_command($app, $display_action);
@@ -3244,7 +3246,7 @@ final class MCB_Frontend_Portal {
 
         $s = $this->settings();
 
-        if ($s['webhook_hide_message'] !== '1') {
+        if (!($context === 'list' && $s['webhook_hide_message'] === '1')) {
             $raw_result = isset($app->webhook_result) ? trim((string) $app->webhook_result) : '';
 
             $override = '';
@@ -3389,7 +3391,7 @@ final class MCB_Frontend_Portal {
         }
         echo '<table class="mcb-table"><thead><tr><th>Minecraft</th><th>Name</th><th>Status</th><th>Whitelist</th><th>Notiz</th><th>Bearbeitet von</th><th>Datum</th><th></th></tr></thead><tbody>';
         if (!$rows) echo '<tr><td colspan="8">Keine Bewerbungen gefunden.</td></tr>';
-        foreach ($rows as $r) echo '<tr><td data-label="Minecraft"><strong>'.esc_html($r->minecraft_name).'</strong></td><td data-label="Name">'.esc_html($r->real_name ?: '–').'</td><td data-label="Status">'.esc_html($this->esc_status($r->status)).'</td><td data-label="Whitelist">'.$this->render_webhook_status($r).'</td><td data-label="Notiz">'.$this->note_preview_html($r->admin_note, $r->note_author ?? '', $r->note_updated_at ?? '').'</td><td data-label="Bearbeitet von">'.(!empty($r->decided_by) ? esc_html($r->decided_by) : '<span class="mcb-muted">–</span>').'</td><td data-label="Datum">'.esc_html($r->created_at).'</td><td><a class="mcb-btn secondary" href="'.esc_url($this->portal_url(array('view'=>$r->id))).'">Öffnen</a></td></tr>';
+        foreach ($rows as $r) echo '<tr><td data-label="Minecraft"><strong>'.esc_html($r->minecraft_name).'</strong></td><td data-label="Name">'.esc_html($r->real_name ?: '–').'</td><td data-label="Status">'.esc_html($this->esc_status($r->status)).'</td><td data-label="Whitelist">'.$this->render_webhook_status($r, 'list').'</td><td data-label="Notiz">'.$this->note_preview_html($r->admin_note, $r->note_author ?? '', $r->note_updated_at ?? '').'</td><td data-label="Bearbeitet von">'.(!empty($r->decided_by) ? esc_html($r->decided_by) : '<span class="mcb-muted">–</span>').'</td><td data-label="Datum">'.esc_html($r->created_at).'</td><td><a class="mcb-btn secondary" href="'.esc_url($this->portal_url(array('view'=>$r->id))).'">Öffnen</a></td></tr>';
         echo '</tbody></table>';
 
         if ($total_pages > 1) {
