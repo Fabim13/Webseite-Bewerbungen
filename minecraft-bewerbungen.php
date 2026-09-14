@@ -2,7 +2,7 @@
 /*
 Plugin Name: Minecraft Bewerbungen
 Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
-Version: 3.13.0
+Version: 3.13.1
 Author: Serverteam
 Requires at least: 5.8
 Requires PHP: 7.2
@@ -147,6 +147,7 @@ final class MCB_Whitelist_Support {
             'webhook_success_text' => '',
             'webhook_failed_text' => '',
             'webhook_warning_text' => '',
+            'webhook_hide_message' => '0',
             'whitelist_json_path' => '',
             'server_log_path' => '',
             'whitelist_autocheck_enabled' => '1',
@@ -807,24 +808,27 @@ class MC_Bewerbungen_Safe_Plugin {
 
         $html .= $badge;
 
-        $raw_result = isset($row->webhook_result) ? $row->webhook_result : '';
         $settings = $this->get_settings();
 
-        $override = '';
-        if ($success === '1' && $settings['webhook_success_text'] !== '') {
-            $override = $settings['webhook_success_text'];
-        } elseif ($success === '0' && $settings['webhook_failed_text'] !== '') {
-            $override = $settings['webhook_failed_text'];
-        } elseif ($success === 'w' && $settings['webhook_warning_text'] !== '') {
-            $override = $settings['webhook_warning_text'];
-        }
+        if ($settings['webhook_hide_message'] !== '1') {
+            $raw_result = isset($row->webhook_result) ? $row->webhook_result : '';
 
-        $display_text = $override !== '' ? $override : $raw_result;
+            $override = '';
+            if ($success === '1' && $settings['webhook_success_text'] !== '') {
+                $override = $settings['webhook_success_text'];
+            } elseif ($success === '0' && $settings['webhook_failed_text'] !== '') {
+                $override = $settings['webhook_failed_text'];
+            } elseif ($success === 'w' && $settings['webhook_warning_text'] !== '') {
+                $override = $settings['webhook_warning_text'];
+            }
 
-        if ($display_text !== '') {
-            // Bei eigenem Text bleibt die Original-Serverantwort als Tooltip beim Drüberhovern erhalten.
-            $tooltip = $raw_result !== '' ? $raw_result : $display_text;
-            $html .= '<div style="margin-top:5px;font-size:12px;color:#50575e;max-width:320px;white-space:normal;word-break:break-word;" title="' . esc_attr($tooltip) . '">' . esc_html($display_text) . '</div>';
+            $display_text = $override !== '' ? $override : $raw_result;
+
+            if ($display_text !== '') {
+                // Bei eigenem Text bleibt die Original-Serverantwort als Tooltip beim Drüberhovern erhalten.
+                $tooltip = $raw_result !== '' ? $raw_result : $display_text;
+                $html .= '<div style="margin-top:5px;font-size:12px;color:#50575e;max-width:320px;white-space:normal;word-break:break-word;" title="' . esc_attr($tooltip) . '">' . esc_html($display_text) . '</div>';
+            }
         }
 
         return $html;
@@ -2183,6 +2187,21 @@ class MC_Bewerbungen_Safe_Plugin {
                 </p>
                 <table class="form-table">
                     <tr>
+                        <th><label for="webhook_hide_message">Zusatztext komplett ausblenden</label></th>
+                        <td>
+                            <label>
+                                <input type="checkbox" id="webhook_hide_message" name="webhook_hide_message" value="1" <?php checked($settings['webhook_hide_message'], '1'); ?>>
+                                Ja, bei Whitelist-Status nur das Badge (✅/❌/⚠️) anzeigen, keinen Text darunter
+                            </label>
+                            <p class="description">
+                                Blendet die Kurzmeldung unter dem Badge komplett aus (weder Original-Antwort noch die unten
+                                eingestellten eigenen Texte) – überall dort, wo der Whitelist-Status angezeigt wird (Backend
+                                und Bewerbungspanel). Praktisch, wenn euer Root-Server-Skript unpassende oder verwirrende
+                                Texte mitschickt.
+                            </p>
+                        </td>
+                    </tr>
+                    <tr>
                         <th><label for="webhook_success_text">Text bei Erfolg</label></th>
                         <td>
                             <input class="regular-text" type="text" id="webhook_success_text" name="webhook_success_text" value="<?php echo esc_attr($settings['webhook_success_text']); ?>" placeholder="z. B. Spieler wurde erfolgreich whitelistet.">
@@ -2280,6 +2299,7 @@ class MC_Bewerbungen_Safe_Plugin {
             'webhook_success_text' => isset($_POST['webhook_success_text']) ? trim(sanitize_text_field(wp_unslash($_POST['webhook_success_text']))) : '',
             'webhook_failed_text' => isset($_POST['webhook_failed_text']) ? trim(sanitize_text_field(wp_unslash($_POST['webhook_failed_text']))) : '',
             'webhook_warning_text' => isset($_POST['webhook_warning_text']) ? trim(sanitize_text_field(wp_unslash($_POST['webhook_warning_text']))) : '',
+            'webhook_hide_message' => isset($_POST['webhook_hide_message']) ? '1' : '0',
         );
 
         update_option($this->option_name, $settings);
@@ -3222,23 +3242,26 @@ final class MCB_Frontend_Portal {
 
         $html .= '<p><span class="mcb-badge ' . esc_attr($badge_class) . '">' . esc_html($badge_text) . '</span></p>';
 
-        $raw_result = isset($app->webhook_result) ? trim((string) $app->webhook_result) : '';
         $s = $this->settings();
 
-        $override = '';
-        if ($success === '1' && $s['webhook_success_text'] !== '') {
-            $override = $s['webhook_success_text'];
-        } elseif ($success === '0' && $s['webhook_failed_text'] !== '') {
-            $override = $s['webhook_failed_text'];
-        } elseif ($success === 'w' && $s['webhook_warning_text'] !== '') {
-            $override = $s['webhook_warning_text'];
-        }
+        if ($s['webhook_hide_message'] !== '1') {
+            $raw_result = isset($app->webhook_result) ? trim((string) $app->webhook_result) : '';
 
-        $result_text = $override !== '' ? $override : $raw_result;
+            $override = '';
+            if ($success === '1' && $s['webhook_success_text'] !== '') {
+                $override = $s['webhook_success_text'];
+            } elseif ($success === '0' && $s['webhook_failed_text'] !== '') {
+                $override = $s['webhook_failed_text'];
+            } elseif ($success === 'w' && $s['webhook_warning_text'] !== '') {
+                $override = $s['webhook_warning_text'];
+            }
 
-        if ($result_text !== '') {
-            $tooltip = $raw_result !== '' ? $raw_result : $result_text;
-            $html .= '<p style="white-space:normal;word-break:break-word;" title="' . esc_attr($tooltip) . '">' . esc_html($result_text) . '</p>';
+            $result_text = $override !== '' ? $override : $raw_result;
+
+            if ($result_text !== '') {
+                $tooltip = $raw_result !== '' ? $raw_result : $result_text;
+                $html .= '<p style="white-space:normal;word-break:break-word;" title="' . esc_attr($tooltip) . '">' . esc_html($result_text) . '</p>';
+            }
         }
 
         return $html;
