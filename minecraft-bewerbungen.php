@@ -2,7 +2,7 @@
 /*
 Plugin Name: Minecraft Bewerbungen
 Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
-Version: 3.13.2
+Version: 3.13.3
 Author: Serverteam
 Requires at least: 5.8
 Requires PHP: 7.2
@@ -786,8 +786,9 @@ class MC_Bewerbungen_Safe_Plugin {
         $display_action = $row->status === 'removed' ? 'remove' : 'add';
         $command = $this->webhook_command($row, $display_action);
         $success = isset($row->webhook_success) ? $row->webhook_success : '';
+        $hide_extra = $context === 'list' && $this->get_settings()['webhook_hide_message'] === '1';
 
-        $html = '<div style="font-size:12px;color:#646970;margin-bottom:5px;">Befehl: <code>' . esc_html($command) . '</code></div>';
+        $html = $hide_extra ? '' : '<div style="font-size:12px;color:#646970;margin-bottom:5px;">Befehl: <code>' . esc_html($command) . '</code></div>';
 
         if (!$webhook_attempted) {
             $html .= '<span style="color:#8c8f94;font-size:12px;">Wird erst bei „Annehmen" gesendet</span>';
@@ -808,9 +809,8 @@ class MC_Bewerbungen_Safe_Plugin {
 
         $html .= $badge;
 
-        $settings = $this->get_settings();
-
-        if (!($context === 'list' && $settings['webhook_hide_message'] === '1')) {
+        if (!$hide_extra) {
+            $settings = $this->get_settings();
             $raw_result = isset($row->webhook_result) ? $row->webhook_result : '';
 
             $override = '';
@@ -2191,15 +2191,14 @@ class MC_Bewerbungen_Safe_Plugin {
                         <td>
                             <label>
                                 <input type="checkbox" id="webhook_hide_message" name="webhook_hide_message" value="1" <?php checked($settings['webhook_hide_message'], '1'); ?>>
-                                Ja, in der Übersichtsliste nur das Badge (✅/❌/⚠️) anzeigen, keinen Text darunter
+                                Ja, in der Übersichtsliste nur das Badge (✅/❌/⚠️) anzeigen, weder Befehlszeile noch Kurzmeldung
                             </label>
                             <p class="description">
-                                Blendet die Kurzmeldung unter dem Badge nur in der <strong>Übersichtsliste</strong> aus (weder
-                                Original-Antwort noch die unten eingestellten eigenen Texte) – in Backend und
-                                Bewerbungspanel. Auf der <strong>Detailseite</strong> einer einzelnen Bewerbung bleibt der Text
-                                weiterhin sichtbar. Praktisch, wenn euer Root-Server-Skript unpassende oder verwirrende Texte
-                                mitschickt, die in der Liste stören, beim gezielten Prüfen einer Bewerbung aber hilfreich
-                                bleiben.
+                                Blendet in der <strong>Übersichtsliste</strong> sowohl die Zeile „Befehl: ..." als auch die
+                                Kurzmeldung unter dem Badge aus (weder Original-Antwort noch die unten eingestellten eigenen
+                                Texte) – in Backend und Bewerbungspanel. Auf der <strong>Detailseite</strong> einer einzelnen
+                                Bewerbung bleiben beide weiterhin sichtbar. Praktisch, wenn diese Zusatzinfos in der Liste nur
+                                stören, beim gezielten Prüfen einer einzelnen Bewerbung aber hilfreich bleiben.
                             </p>
                         </td>
                     </tr>
@@ -3220,8 +3219,9 @@ final class MCB_Frontend_Portal {
         $attempted = in_array($app->status, array('accepted', 'removed'), true);
         $display_action = $app->status === 'removed' ? 'remove' : 'add';
         $command = $this->webhook_command($app, $display_action);
+        $hide_extra = $context === 'list' && $this->settings()['webhook_hide_message'] === '1';
 
-        $html = '<p class="mcb-muted" style="margin:0 0 6px;">Befehl: <code>' . esc_html($command) . '</code></p>';
+        $html = $hide_extra ? '' : '<p class="mcb-muted" style="margin:0 0 6px;">Befehl: <code>' . esc_html($command) . '</code></p>';
 
         if (!$attempted) {
             return $html . '<p class="mcb-muted">Wird erst bei „Annehmen" gesendet</p>';
@@ -3244,9 +3244,8 @@ final class MCB_Frontend_Portal {
 
         $html .= '<p><span class="mcb-badge ' . esc_attr($badge_class) . '">' . esc_html($badge_text) . '</span></p>';
 
-        $s = $this->settings();
-
-        if (!($context === 'list' && $s['webhook_hide_message'] === '1')) {
+        if (!$hide_extra) {
+            $s = $this->settings();
             $raw_result = isset($app->webhook_result) ? trim((string) $app->webhook_result) : '';
 
             $override = '';
