@@ -2,7 +2,7 @@
 /*
 Plugin Name: Minecraft Bewerbungen
 Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
-Version: 3.13.4
+Version: 3.14.0
 Author: Serverteam
 Requires at least: 5.8
 Requires PHP: 7.2
@@ -1469,6 +1469,30 @@ class MC_Bewerbungen_Safe_Plugin {
             if ($success === 'w') return '<span style="display:inline-block;padding:2px 8px;border-radius:10px;background:#fcf0cf;border:1px solid #dba617;color:#7a5b00;font-size:12px;">⚠️ Unklar</span>';
             return '<span style="display:inline-block;padding:2px 8px;border-radius:10px;background:#f0f0f1;border:1px solid #c3c4c7;color:#50575e;font-size:12px;">– Keine</span>';
         };
+
+        $success_label = function ($success) {
+            if ($success === '1') return 'Erfolgreich';
+            if ($success === '0') return 'Fehlgeschlagen';
+            if ($success === 'w') return 'Unklar';
+            return 'Keine';
+        };
+
+        // Klartext-Fassung der Tabelle für den "Alle kopieren"-Button - auf dem
+        // Handy lässt sich die breite Tabelle schlecht lesen/markieren, dieser
+        // Text ist zum Einfügen (z. B. in einen Chat) gedacht.
+        $copy_lines = array();
+        foreach ($rows as $row) {
+            $copy_lines[] = implode("\n", array(
+                'Muster: ' . $row->example_text,
+                'Edition: ' . ($row->edition === 'bedrock' ? 'Bedrock' : 'Java')
+                    . ' | Aktion: ' . $row->action
+                    . ' | Quelle: ' . ($row->source === 'log' ? 'Server-Log' : 'Webhook')
+                    . ' | Ergebnis: ' . $success_label($row->success)
+                    . ' | Häufigkeit: ' . (int) $row->occurrences,
+                'Zuerst gesehen: ' . $row->first_seen . ' | Zuletzt gesehen: ' . $row->last_seen,
+            ));
+        }
+        $copy_text = implode("\n---\n", $copy_lines);
         ?>
         <div class="wrap">
             <h1>Antwort-Protokoll</h1>
@@ -1483,6 +1507,45 @@ class MC_Bewerbungen_Safe_Plugin {
             <?php if (empty($rows)) : ?>
                 <p>Noch keine Rückmeldungen protokolliert.</p>
             <?php else : ?>
+                <p>
+                    <button type="button" class="button button-primary" id="mc-responses-copy-btn" onclick="mcCopyResponses()">📋 Alle kopieren</button>
+                    <span id="mc-responses-copy-feedback" style="margin-left:8px;color:#0d4f1a;font-weight:600;"></span>
+                </p>
+                <textarea id="mc-responses-copy-text" style="position:absolute;left:-9999px;top:-9999px;" readonly><?php echo esc_textarea($copy_text); ?></textarea>
+                <script>
+                function mcCopyResponses() {
+                    var textarea = document.getElementById('mc-responses-copy-text');
+                    var feedback = document.getElementById('mc-responses-copy-feedback');
+                    var text = textarea.value;
+
+                    function showFeedback(ok) {
+                        feedback.style.color = ok ? '#0d4f1a' : '#842029';
+                        feedback.textContent = ok ? 'Kopiert! ✅' : 'Kopieren fehlgeschlagen – bitte Text manuell markieren.';
+                        setTimeout(function () { feedback.textContent = ''; }, 4000);
+                    }
+
+                    function fallbackCopy() {
+                        textarea.style.position = 'fixed';
+                        textarea.focus();
+                        textarea.select();
+                        try {
+                            var ok = document.execCommand('copy');
+                            showFeedback(ok);
+                        } catch (e) {
+                            showFeedback(false);
+                        }
+                        textarea.style.position = 'absolute';
+                    }
+
+                    if (navigator.clipboard && window.isSecureContext) {
+                        navigator.clipboard.writeText(text).then(function () {
+                            showFeedback(true);
+                        }, fallbackCopy);
+                    } else {
+                        fallbackCopy();
+                    }
+                }
+                </script>
                 <table class="widefat fixed striped">
                     <thead>
                         <tr>
