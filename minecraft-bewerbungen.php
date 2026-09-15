@@ -2,7 +2,7 @@
 /*
 Plugin Name: Minecraft Bewerbungen
 Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
-Version: 3.18.0
+Version: 3.19.0
 Author: Serverteam
 Requires at least: 5.8
 Requires PHP: 7.2
@@ -1135,6 +1135,16 @@ class MC_Bewerbungen_Safe_Plugin {
             .mc-app-edition-tile .mc-app-edition-icon{font-size:28px}
             .mc-app-edition-tile.is-selected,.mc-app-edition-tile:has(input:checked){border-color:var(--nbo-primary);background:color-mix(in srgb, var(--nbo-primary) 15%, var(--nbo-card))}
             .mc-app-edition-tile:focus-within{outline:2px solid var(--nbo-primary);outline-offset:2px}
+            .mc-app-steps{display:flex;justify-content:space-between;margin-bottom:26px;gap:8px;flex-wrap:wrap}
+            .mc-app-step-indicator{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:700;color:color-mix(in srgb, var(--nbo-text) 55%, transparent);flex:1;justify-content:center;cursor:pointer;background:none;border:0;padding:4px;font-family:inherit}
+            .mc-app-step-num{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;min-width:26px;border-radius:50%;border:1px solid color-mix(in srgb, var(--nbo-text) 40%, transparent);font-size:13px}
+            .mc-app-step-indicator.is-active{color:var(--nbo-text)}
+            .mc-app-step-indicator.is-active .mc-app-step-num{border-color:var(--nbo-primary);color:var(--nbo-primary)}
+            .mc-app-step-indicator.is-done .mc-app-step-num{background:var(--nbo-primary);border-color:var(--nbo-primary);color:var(--nbo-bg)}
+            .mc-app-step-nav{display:flex;justify-content:space-between;margin-top:10px;gap:12px}
+            .mc-app-button-secondary{background:color-mix(in srgb, var(--nbo-primary) 15%, var(--nbo-card))!important;color:var(--nbo-text)!important}
+            .mc-app-button-secondary:hover{background:color-mix(in srgb, var(--nbo-primary) 25%, var(--nbo-card))!important}
+            @media(max-width:700px){.mc-app-step-indicator span:last-child{display:none}.mc-app-step-nav .mc-app-button{flex:1}}
             .mc-app-button{display:inline-block;border:0;border-radius:12px;padding:13px 24px;font-size:16px;font-weight:900;cursor:pointer;background:linear-gradient(180deg,var(--nbo-primary),color-mix(in srgb, var(--nbo-primary) 70%, black));color:var(--nbo-bg)!important;text-transform:uppercase;letter-spacing:.4px;box-shadow:0 8px 18px rgba(0,0,0,.28)}
             .mc-app-button:hover{background:linear-gradient(180deg,color-mix(in srgb, var(--nbo-primary) 85%, white),var(--nbo-primary))}
             .mc-app-notice{max-width:820px;margin:18px auto;padding:15px 17px;border-radius:12px;font-weight:800}
@@ -1177,73 +1187,88 @@ class MC_Bewerbungen_Safe_Plugin {
                 <input type="hidden" name="action" value="mc_bewerbung_submit">
                 <input type="hidden" name="return_url" value="<?php echo esc_attr($return_url); ?>">
 
-                <div class="mc-app-field">
-                    <label for="mc_real_name">Echter Name<?php echo $real_name_required ? ' *' : ''; ?></label>
-                    <input id="mc_real_name" name="real_name" type="text" <?php echo $real_name_required ? 'required' : ''; ?>>
+                <div class="mc-app-steps">
+                    <button type="button" class="mc-app-step-indicator is-active" data-step-indicator="0"><span class="mc-app-step-num">1</span><span>Persönliches</span></button>
+                    <button type="button" class="mc-app-step-indicator" data-step-indicator="1"><span class="mc-app-step-num">2</span><span>Minecraft</span></button>
+                    <button type="button" class="mc-app-step-indicator" data-step-indicator="2"><span class="mc-app-step-num">3</span><span>Bewerbung</span></button>
                 </div>
 
-                <div class="mc-app-field">
-                    <label for="mc_minecraft_name">Minecraft-Name *</label>
-                    <div class="mc-app-name-row">
-                        <input id="mc_minecraft_name" name="minecraft_name" type="text" required autocomplete="off">
-                        <img id="mc_skin_preview" class="mc-app-skin-preview" src="" alt="" hidden>
+                <div class="mc-app-step" data-step="0">
+                    <div class="mc-app-field">
+                        <label for="mc_real_name">Echter Name<?php echo $real_name_required ? ' *' : ''; ?></label>
+                        <input id="mc_real_name" name="real_name" type="text" <?php echo $real_name_required ? 'required' : ''; ?>>
                     </div>
-                    <div class="mc-app-help">Skin-Vorschau funktioniert nur für Java-Namen.</div>
+
+                    <div class="mc-app-field">
+                        <label for="mc_birthdate">Geburtsdatum *</label>
+                        <input id="mc_birthdate" name="birthdate" type="date" max="<?php echo esc_attr(date('Y-m-d')); ?>" required>
+                        <div class="mc-app-help">Du musst mindestens 16 Jahre alt sein, um dich zu bewerben.</div>
+                    </div>
+
+                    <?php if ($email_field_enabled) : ?>
+                    <div class="mc-app-field">
+                        <label for="mc_email">E-Mail-Adresse<?php echo $email_required ? ' *' : ''; ?></label>
+                        <input id="mc_email" name="email" type="email" <?php echo $email_required ? 'required' : ''; ?>>
+                        <div class="mc-app-help"><?php echo $email_required
+                            ? 'Wir senden Dir eine E-Mail bei Annahme oder Ablehnung.'
+                            : 'Wenn du eine E-Mail angibst, senden wir dir die Annahme oder Ablehnung.'; ?></div>
+                    </div>
+                    <?php endif; ?>
+
+                    <div class="mc-app-field">
+                        <label for="mc_discord_name">Discord-Name</label>
+                        <input id="mc_discord_name" name="discord_name" type="text" maxlength="100">
+                    </div>
                 </div>
 
-                <div class="mc-app-field">
-                    <label>Edition *</label>
-                    <div class="mc-app-edition-tiles">
-                        <label class="mc-app-edition-tile">
-                            <input type="radio" name="edition" value="java" required>
-                            <span class="mc-app-edition-icon">💻</span>
-                            <span>Java-Edition</span>
-                        </label>
-                        <label class="mc-app-edition-tile">
-                            <input type="radio" name="edition" value="bedrock" required>
-                            <span class="mc-app-edition-icon">📱</span>
-                            <span>Bedrock-Edition</span>
+                <div class="mc-app-step" data-step="1" hidden>
+                    <div class="mc-app-field">
+                        <label>Edition *</label>
+                        <div class="mc-app-edition-tiles">
+                            <label class="mc-app-edition-tile">
+                                <input type="radio" name="edition" value="java" required>
+                                <span class="mc-app-edition-icon">💻</span>
+                                <span>Java-Edition</span>
+                            </label>
+                            <label class="mc-app-edition-tile">
+                                <input type="radio" name="edition" value="bedrock" required>
+                                <span class="mc-app-edition-icon">📱</span>
+                                <span>Bedrock-Edition</span>
+                            </label>
+                        </div>
+                        <div class="mc-app-help">Für Smartphone, Xbox oder PlayStation wähle Bedrock-Edition. Wir benötigen deinen Minecraft-Spielernamen, nicht deinen Mojang-Accountnamen.</div>
+                    </div>
+
+                    <div class="mc-app-field">
+                        <label for="mc_minecraft_name">Minecraft-Name *</label>
+                        <div class="mc-app-name-row">
+                            <input id="mc_minecraft_name" name="minecraft_name" type="text" required autocomplete="off">
+                            <img id="mc_skin_preview" class="mc-app-skin-preview" src="" alt="" hidden>
+                        </div>
+                        <div class="mc-app-help">Skin-Vorschau funktioniert nur für Java-Namen.</div>
+                    </div>
+                </div>
+
+                <div class="mc-app-step" data-step="2" hidden>
+                    <div class="mc-app-field">
+                        <label for="mc_reason">Warum möchtest du auf den Server? *</label>
+                        <textarea id="mc_reason" name="reason" minlength="<?php echo esc_attr($reason_min_length); ?>" required></textarea>
+                        <div class="mc-app-help">Mindestens <?php echo esc_html($reason_min_length); ?> Zeichen.</div>
+                    </div>
+
+                    <div class="mc-app-field">
+                        <label class="mc-app-checkbox">
+                            <input name="rules_accepted" type="checkbox" value="1" required>
+                            <span>Ich habe die <a href="https://newblockorder.de/regeln" target="_blank">Regeln</a> gelesen und akzeptiere sie. *</span>
                         </label>
                     </div>
-                    <div class="mc-app-help">Für Smartphone, Xbox oder PlayStation wähle Bedrock-Edition. Wir benötigen deinen Minecraft-Spielernamen, nicht deinen Mojang-Accountnamen.</div>
                 </div>
 
-                <div class="mc-app-field">
-                    <label for="mc_birthdate">Geburtsdatum *</label>
-                    <input id="mc_birthdate" name="birthdate" type="date" max="<?php echo esc_attr(date('Y-m-d')); ?>" required>
-                    <div class="mc-app-help">Du musst mindestens 16 Jahre alt sein, um dich zu bewerben.</div>
+                <div class="mc-app-step-nav">
+                    <button type="button" class="mc-app-button mc-app-button-secondary" data-step-back hidden>← Zurück</button>
+                    <button type="button" class="mc-app-button" data-step-next style="margin-left:auto;">Weiter →</button>
+                    <button class="mc-app-button" type="submit" data-step-submit hidden>Bewerbung absenden</button>
                 </div>
-
-                <?php if ($email_field_enabled) : ?>
-                <div class="mc-app-field">
-                    <label for="mc_email">E-Mail-Adresse<?php echo $email_required ? ' *' : ''; ?></label>
-                    <input id="mc_email" name="email" type="email" <?php echo $email_required ? 'required' : ''; ?>>
-                    <div class="mc-app-help"><?php echo $email_required
-                        ? 'Wir senden Dir eine E-Mail bei Annahme oder Ablehnung.'
-                        : 'Wenn du eine E-Mail angibst, senden wir dir die Annahme oder Ablehnung.'; ?></div>
-                </div>
-                <?php endif; ?>
-
-                <div class="mc-app-field">
-                    <label for="mc_discord_name">Discord-Name</label>
-                    <input id="mc_discord_name" name="discord_name" type="text" maxlength="100">
-                    
-                </div>
-
-                <div class="mc-app-field">
-                    <label for="mc_reason">Warum möchtest du auf den Server? *</label>
-                    <textarea id="mc_reason" name="reason" minlength="<?php echo esc_attr($reason_min_length); ?>" required></textarea>
-                    <div class="mc-app-help">Mindestens <?php echo esc_html($reason_min_length); ?> Zeichen.</div>
-                </div>
-
-                <div class="mc-app-field">
-                    <label class="mc-app-checkbox">
-                        <input name="rules_accepted" type="checkbox" value="1" required>
-                        <span>Ich habe die <a href="https://newblockorder.de/regeln" target="_blank">Regeln</a> gelesen und akzeptiere sie. *</span>
-                    </label>
-                </div>
-
-                <button class="mc-app-button" type="submit">Bewerbung absenden</button>
             </form>
         </div>
         <script>
@@ -1293,6 +1318,64 @@ class MC_Bewerbungen_Safe_Plugin {
                     });
                 });
             });
+        })();
+        (function(){
+            var steps = document.querySelectorAll('.mc-app-step');
+            var indicators = document.querySelectorAll('.mc-app-step-indicator');
+            var backBtn = document.querySelector('[data-step-back]');
+            var nextBtn = document.querySelector('[data-step-next]');
+            var submitBtn = document.querySelector('[data-step-submit]');
+            if (!steps.length || !backBtn || !nextBtn || !submitBtn) { return; }
+
+            var current = 0;
+
+            function showStep(index) {
+                current = index;
+                steps.forEach(function(step, i){ step.hidden = i !== index; });
+                indicators.forEach(function(ind, i){
+                    ind.classList.toggle('is-active', i === index);
+                    ind.classList.toggle('is-done', i < index);
+                });
+                var isLast = index === steps.length - 1;
+                backBtn.hidden = index === 0;
+                nextBtn.hidden = isLast;
+                submitBtn.hidden = !isLast;
+                steps[index].scrollIntoView({block: 'nearest'});
+            }
+
+            function stepValid(index) {
+                var inputs = steps[index].querySelectorAll('input, select, textarea');
+                for (var i = 0; i < inputs.length; i++) {
+                    if (!inputs[i].checkValidity()) {
+                        inputs[i].reportValidity();
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            nextBtn.addEventListener('click', function(){
+                if (stepValid(current) && current < steps.length - 1) {
+                    showStep(current + 1);
+                }
+            });
+
+            backBtn.addEventListener('click', function(){
+                if (current > 0) { showStep(current - 1); }
+            });
+
+            indicators.forEach(function(ind, i){
+                ind.addEventListener('click', function(){
+                    var target = parseInt(this.getAttribute('data-step-indicator'), 10);
+                    if (target <= current) { showStep(target); return; }
+                    for (var s = current; s < target; s++) {
+                        if (!stepValid(s)) { showStep(s); return; }
+                    }
+                    showStep(target);
+                });
+            });
+
+            showStep(0);
         })();
         </script>
         <?php
