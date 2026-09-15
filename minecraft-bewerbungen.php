@@ -2,7 +2,7 @@
 /*
 Plugin Name: Minecraft Bewerbungen
 Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
-Version: 3.21.0
+Version: 3.22.0
 Author: Serverteam
 Requires at least: 5.8
 Requires PHP: 7.2
@@ -132,7 +132,6 @@ final class MCB_Whitelist_Support {
             'email_required' => '0',
             'real_name_required' => '1',
             'prevent_duplicate_pending' => '1',
-            'reason_min_length' => '5',
             'reason_question_label' => 'Warum möchtest du auf den Server?',
             'admin_notify_enabled' => '0',
             'admin_notify_email' => '',
@@ -1123,7 +1122,6 @@ class MC_Bewerbungen_Safe_Plugin {
 
     private function notice_text($code) {
         $settings = $this->get_settings();
-        $reason_min_length = $this->get_reason_min_length($settings);
 
         $messages = array(
             'success' => 'Vielen Dank für deine Bewerbung! Wir prüfen sie und melden uns bei dir.',
@@ -1136,7 +1134,7 @@ class MC_Bewerbungen_Safe_Plugin {
             'age_min' => 'Du musst mindestens 16 Jahre alt sein, um dich zu bewerben.',
             'email' => 'Die E-Mail-Adresse ist ungültig. Lasse das Feld leer oder gib eine gültige Adresse ein.',
             'email_required' => 'Bitte gib eine gültige E-Mail-Adresse an.',
-            'reason' => sprintf('Bitte schreibe mindestens %d Zeichen bei „%s".', $reason_min_length, $settings['reason_question_label']),
+            'reason' => sprintf('Bitte fülle das Feld „%s" aus.', $settings['reason_question_label']),
             'custom_questions' => 'Bitte fülle alle als Pflichtfeld markierten Zusatzfragen aus.',
             'rules' => 'Bitte bestätige, dass du die Regeln gelesen hast.',
             'save' => 'Die Bewerbung konnte nicht gespeichert werden.',
@@ -1144,24 +1142,6 @@ class MC_Bewerbungen_Safe_Plugin {
         );
 
         return isset($messages[$code]) ? $messages[$code] : 'Bitte prüfe deine Eingaben.';
-    }
-
-    /**
-     * Liest die eingestellte Mindestlänge für die Begründung aus den Einstellungen,
-     * mit sicherer Absicherung nach unten (mind. 1 Zeichen) und einem Fallback auf 5.
-     */
-    private function get_reason_min_length($settings = null) {
-        if ($settings === null) {
-            $settings = $this->get_settings();
-        }
-
-        $value = isset($settings['reason_min_length']) ? intval($settings['reason_min_length']) : 5;
-
-        if ($value < 1) {
-            $value = 1;
-        }
-
-        return $value;
     }
 
     /**
@@ -1261,7 +1241,6 @@ class MC_Bewerbungen_Safe_Plugin {
         $email_field_enabled = $settings['email_field_enabled'] === '1';
         $email_required = $settings['email_required'] === '1';
         $real_name_required = $settings['real_name_required'] === '1';
-        $reason_min_length = $this->get_reason_min_length($settings);
         $custom_questions = $this->custom_questions($settings);
 
         $current_url = (is_ssl() ? 'https://' : 'http://') . $_SERVER['HTTP_HOST'] . $_SERVER['REQUEST_URI'];
@@ -1355,8 +1334,7 @@ class MC_Bewerbungen_Safe_Plugin {
                 <div class="mc-app-step" data-step="2" hidden>
                     <div class="mc-app-field">
                         <label for="mc_reason"><?php echo esc_html($settings['reason_question_label']); ?> *</label>
-                        <textarea id="mc_reason" name="reason" minlength="<?php echo esc_attr($reason_min_length); ?>" required></textarea>
-                        <div class="mc-app-help">Mindestens <?php echo esc_html($reason_min_length); ?> Zeichen.</div>
+                        <textarea id="mc_reason" name="reason" required></textarea>
                     </div>
 
                     <?php foreach ($custom_questions as $q_index => $q) : ?>
@@ -1586,7 +1564,6 @@ class MC_Bewerbungen_Safe_Plugin {
         $email_required = $settings['email_required'] === '1';
         $real_name_required = $settings['real_name_required'] === '1';
         $prevent_duplicate_pending = $settings['prevent_duplicate_pending'] === '1';
-        $reason_min_length = $this->get_reason_min_length($settings);
 
         $real_name = isset($_POST['real_name']) ? trim(sanitize_text_field(wp_unslash($_POST['real_name']))) : '';
         $minecraft_name = isset($_POST['minecraft_name']) ? trim(sanitize_text_field(wp_unslash($_POST['minecraft_name']))) : '';
@@ -1650,7 +1627,7 @@ class MC_Bewerbungen_Safe_Plugin {
             exit;
         }
 
-        if (mb_strlen($reason) < $reason_min_length) {
+        if ($reason === '') {
             wp_safe_redirect(add_query_arg('mc_error', 'reason', $return_url));
             exit;
         }
@@ -2275,13 +2252,6 @@ class MC_Bewerbungen_Safe_Plugin {
                         </td>
                     </tr>
                     <tr>
-                        <th><label for="reason_min_length">Mindestlänge der Begründung</label></th>
-                        <td>
-                            <input type="number" min="1" step="1" id="reason_min_length" name="reason_min_length" value="<?php echo esc_attr($this->get_reason_min_length($settings)); ?>" style="width:100px;">
-                            <p class="description">Wie viele Zeichen jemand mindestens in diesem Feld schreiben muss.</p>
-                        </td>
-                    </tr>
-                    <tr>
                         <th><label for="prevent_duplicate_pending">Doppelte Bewerbungen verhindern</label></th>
                         <td>
                             <label>
@@ -2667,11 +2637,6 @@ class MC_Bewerbungen_Safe_Plugin {
             wp_die('Sicherheitsprüfung fehlgeschlagen.');
         }
 
-        $reason_min_length = isset($_POST['reason_min_length']) ? intval($_POST['reason_min_length']) : 5;
-        if ($reason_min_length < 1) {
-            $reason_min_length = 1;
-        }
-
         $custom_questions = array();
         for ($i = 1; $i <= 5; $i++) {
             $custom_questions['custom_question_' . $i] = isset($_POST['custom_question_' . $i]) ? trim(sanitize_text_field(wp_unslash($_POST['custom_question_' . $i]))) : '';
@@ -2684,7 +2649,6 @@ class MC_Bewerbungen_Safe_Plugin {
             'email_required' => isset($_POST['email_required']) ? '1' : '0',
             'prevent_duplicate_pending' => isset($_POST['prevent_duplicate_pending']) ? '1' : '0',
             'reason_question_label' => isset($_POST['reason_question_label']) && trim($_POST['reason_question_label']) !== '' ? sanitize_text_field(wp_unslash($_POST['reason_question_label'])) : 'Warum möchtest du auf den Server?',
-            'reason_min_length' => (string) $reason_min_length,
             'admin_notify_enabled' => isset($_POST['admin_notify_enabled']) ? '1' : '0',
             'admin_notify_email' => isset($_POST['admin_notify_email']) ? sanitize_email(wp_unslash($_POST['admin_notify_email'])) : '',
             'admin_notify_subject' => isset($_POST['admin_notify_subject']) ? sanitize_text_field(wp_unslash($_POST['admin_notify_subject'])) : '',
