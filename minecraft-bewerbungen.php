@@ -2,7 +2,7 @@
 /*
 Plugin Name: Minecraft Bewerbungen
 Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
-Version: 3.17.0
+Version: 3.18.0
 Author: Serverteam
 Requires at least: 5.8
 Requires PHP: 7.2
@@ -1129,6 +1129,12 @@ class MC_Bewerbungen_Safe_Plugin {
             .mc-app-name-row{display:flex;align-items:center;gap:12px}
             .mc-app-name-row input{flex:1}
             .mc-app-skin-preview{width:46px;height:46px;border-radius:10px;border:1px solid color-mix(in srgb, var(--nbo-primary) 60%, transparent);background:var(--nbo-bg);image-rendering:pixelated;flex-shrink:0}
+            .mc-app-edition-tiles{display:flex;gap:12px;flex-wrap:wrap}
+            .mc-app-edition-tile{position:relative;flex:1;min-width:140px;display:flex!important;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:16px;min-height:0!important;border:1px solid color-mix(in srgb, var(--nbo-primary) 40%, transparent);border-radius:12px;cursor:pointer;background:var(--nbo-bg);color:var(--nbo-text);font-weight:700;text-align:center;transition:border-color .15s,background .15s}
+            .mc-app-edition-tile input{position:absolute;opacity:0;width:1px;height:1px;pointer-events:none}
+            .mc-app-edition-tile .mc-app-edition-icon{font-size:28px}
+            .mc-app-edition-tile.is-selected,.mc-app-edition-tile:has(input:checked){border-color:var(--nbo-primary);background:color-mix(in srgb, var(--nbo-primary) 15%, var(--nbo-card))}
+            .mc-app-edition-tile:focus-within{outline:2px solid var(--nbo-primary);outline-offset:2px}
             .mc-app-button{display:inline-block;border:0;border-radius:12px;padding:13px 24px;font-size:16px;font-weight:900;cursor:pointer;background:linear-gradient(180deg,var(--nbo-primary),color-mix(in srgb, var(--nbo-primary) 70%, black));color:var(--nbo-bg)!important;text-transform:uppercase;letter-spacing:.4px;box-shadow:0 8px 18px rgba(0,0,0,.28)}
             .mc-app-button:hover{background:linear-gradient(180deg,color-mix(in srgb, var(--nbo-primary) 85%, white),var(--nbo-primary))}
             .mc-app-notice{max-width:820px;margin:18px auto;padding:15px 17px;border-radius:12px;font-weight:800}
@@ -1186,12 +1192,20 @@ class MC_Bewerbungen_Safe_Plugin {
                 </div>
 
                 <div class="mc-app-field">
-                    <label for="mc_edition">Edition *</label>
-                    <select id="mc_edition" name="edition" required>
-                        <option value="">Bitte auswählen</option>
-                        <option value="java">Java Edition</option>
-                        <option value="bedrock">Bedrock Edition</option>
-                    </select>
+                    <label>Edition *</label>
+                    <div class="mc-app-edition-tiles">
+                        <label class="mc-app-edition-tile">
+                            <input type="radio" name="edition" value="java" required>
+                            <span class="mc-app-edition-icon">💻</span>
+                            <span>Java-Edition</span>
+                        </label>
+                        <label class="mc-app-edition-tile">
+                            <input type="radio" name="edition" value="bedrock" required>
+                            <span class="mc-app-edition-icon">📱</span>
+                            <span>Bedrock-Edition</span>
+                        </label>
+                    </div>
+                    <div class="mc-app-help">Für Smartphone, Xbox oder PlayStation wähle Bedrock-Edition. Wir benötigen deinen Minecraft-Spielernamen, nicht deinen Mojang-Accountnamen.</div>
                 </div>
 
                 <div class="mc-app-field">
@@ -1236,28 +1250,49 @@ class MC_Bewerbungen_Safe_Plugin {
         (function(){
             var nameInput = document.getElementById('mc_minecraft_name');
             var preview = document.getElementById('mc_skin_preview');
-            if (!nameInput || !preview) { return; }
+            var editionRadios = document.querySelectorAll('.mc-app-edition-tile input[name="edition"]');
 
-            var timer = null;
-
-            function updatePreview() {
-                var name = nameInput.value.trim();
-                if (name.length < 3) {
-                    preview.hidden = true;
-                    preview.src = '';
-                    return;
+            function currentEdition() {
+                for (var i = 0; i < editionRadios.length; i++) {
+                    if (editionRadios[i].checked) { return editionRadios[i].value; }
                 }
-                preview.src = 'https://minotar.net/helm/' + encodeURIComponent(name) + '/64.png';
-                preview.alt = 'Skin-Vorschau von ' + name;
-                preview.hidden = false;
+                return '';
             }
 
-            nameInput.addEventListener('input', function(){
-                clearTimeout(timer);
-                timer = setTimeout(updatePreview, 400);
-            });
+            if (nameInput && preview) {
+                var timer = null;
 
-            updatePreview();
+                function updatePreview() {
+                    var name = nameInput.value.trim();
+                    if (name.length < 3 || currentEdition() === 'bedrock') {
+                        preview.hidden = true;
+                        preview.src = '';
+                        return;
+                    }
+                    preview.src = 'https://minotar.net/helm/' + encodeURIComponent(name) + '/64.png';
+                    preview.alt = 'Skin-Vorschau von ' + name;
+                    preview.hidden = false;
+                }
+
+                nameInput.addEventListener('input', function(){
+                    clearTimeout(timer);
+                    timer = setTimeout(updatePreview, 400);
+                });
+
+                editionRadios.forEach(function(radio){
+                    radio.addEventListener('change', updatePreview);
+                });
+
+                updatePreview();
+            }
+
+            editionRadios.forEach(function(radio){
+                radio.addEventListener('change', function(){
+                    editionRadios.forEach(function(r){
+                        r.closest('.mc-app-edition-tile').classList.toggle('is-selected', r.checked);
+                    });
+                });
+            });
         })();
         </script>
         <?php
