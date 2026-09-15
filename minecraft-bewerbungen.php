@@ -2,7 +2,7 @@
 /*
 Plugin Name: Minecraft Bewerbungen
 Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
-Version: 3.19.0
+Version: 3.20.0
 Author: Serverteam
 Requires at least: 5.8
 Requires PHP: 7.2
@@ -155,9 +155,42 @@ final class MCB_Whitelist_Support {
             'accepted_message' => "Hallo {minecraft_name},\n\nvielen Dank für deine Bewerbung. Du wurdest angenommen.\n\nViel Spaß auf dem Server!\n\nDein Serverteam",
             'rejected_subject' => 'Deine Bewerbung wurde abgelehnt',
             'rejected_message' => "Hallo {minecraft_name},\n\nvielen Dank für deine Bewerbung. Leider wurde deine Bewerbung abgelehnt.\n\nViele Grüße\nDein Serverteam",
+            'custom_question_1' => '',
+            'custom_question_2' => '',
+            'custom_question_3' => '',
+            'custom_question_4' => '',
+            'custom_question_5' => '',
         );
 
         return wp_parse_args(get_option(self::OPTION_NAME, array()), $defaults);
+    }
+
+    /**
+     * Dekodiert die in custom_answers gespeicherte JSON-Liste zu einem Array
+     * aus ['question' => ..., 'answer' => ...]. Liefert ein leeres Array bei
+     * fehlendem/ungültigem Inhalt (z. B. alte Bewerbungen ohne diese Spalte).
+     */
+    public static function decode_custom_answers($raw) {
+        if (empty($raw)) {
+            return array();
+        }
+
+        $decoded = json_decode($raw, true);
+        if (!is_array($decoded)) {
+            return array();
+        }
+
+        $result = array();
+        foreach ($decoded as $entry) {
+            if (!empty($entry['question'])) {
+                $result[] = array(
+                    'question' => $entry['question'],
+                    'answer' => isset($entry['answer']) ? $entry['answer'] : '',
+                );
+            }
+        }
+
+        return $result;
     }
 
     public static function webhook_command($application, $action = 'add') {
@@ -669,6 +702,7 @@ class MC_Bewerbungen_Safe_Plugin {
             decided_at datetime DEFAULT NULL,
             note_author varchar(100) DEFAULT '',
             note_updated_at datetime DEFAULT NULL,
+            custom_answers longtext DEFAULT '',
             created_at datetime DEFAULT CURRENT_TIMESTAMP NOT NULL,
             PRIMARY KEY  (id)
         ) $charset_collate;";
@@ -748,6 +782,10 @@ class MC_Bewerbungen_Safe_Plugin {
 
         if (is_array($columns) && !in_array('note_updated_at', $columns, true)) {
             $wpdb->query("ALTER TABLE {$this->table_name} ADD note_updated_at datetime DEFAULT NULL");
+        }
+
+        if (is_array($columns) && !in_array('custom_answers', $columns, true)) {
+            $wpdb->query("ALTER TABLE {$this->table_name} ADD custom_answers longtext DEFAULT ''");
         }
 
         return true;
@@ -923,6 +961,12 @@ class MC_Bewerbungen_Safe_Plugin {
 
                 <h3 style="margin-bottom:8px;">Begründung</h3>
                 <p style="white-space:pre-wrap;overflow-wrap:anywhere;background:#f6f7f7;padding:14px;border-radius:4px;margin:0;"><?php echo nl2br(esc_html($row->reason)); ?></p>
+
+                <?php $custom_answers = $this->decode_custom_answers(isset($row->custom_answers) ? $row->custom_answers : ''); ?>
+                <?php foreach ($custom_answers as $entry) : ?>
+                <h3 style="margin:16px 0 8px;"><?php echo esc_html($entry['question']); ?></h3>
+                <p style="white-space:pre-wrap;overflow-wrap:anywhere;background:#f6f7f7;padding:14px;border-radius:4px;margin:0;"><?php echo nl2br(esc_html($entry['answer'] !== '' ? $entry['answer'] : '–')); ?></p>
+                <?php endforeach; ?>
             </div>
 
             <div style="max-width:640px;">
@@ -1113,6 +1157,53 @@ class MC_Bewerbungen_Safe_Plugin {
         return $value;
     }
 
+    /**
+     * Liest die in den Einstellungen selbst definierten Zusatzfragen aus.
+     * Nur Fragen mit ausgefülltem Text werden zurückgegeben (Index => Fragetext);
+     * eine leere Frage taucht weder im Formular noch in Anzeigen auf.
+     */
+    private function custom_questions($settings = null) {
+        if ($settings === null) {
+            $settings = $this->get_settings();
+        }
+
+        $questions = array();
+        for ($i = 1; $i <= 5; $i++) {
+            $label = isset($settings['custom_question_' . $i]) ? trim($settings['custom_question_' . $i]) : '';
+            if ($label !== '') {
+                $questions[$i] = $label;
+            }
+        }
+
+        return $questions;
+    }
+
+    /**
+     * Formatiert die gespeicherten Zusatzfragen/-antworten (Array von
+     * ['question' => ..., 'answer' => ...]) als lesbaren Text für Platzhalter
+     * wie {custom_answers} in E-Mail-/Discord-Vorlagen.
+     */
+    private function format_custom_answers($custom_answers) {
+        if (empty($custom_answers) || !is_array($custom_answers)) {
+            return '';
+        }
+
+        $lines = array();
+        foreach ($custom_answers as $entry) {
+            if (empty($entry['question'])) {
+                continue;
+            }
+            $answer = isset($entry['answer']) && $entry['answer'] !== '' ? $entry['answer'] : '(keine Angabe)';
+            $lines[] = $entry['question'] . ': ' . $answer;
+        }
+
+        return implode("\n", $lines);
+    }
+
+    private function decode_custom_answers($raw) {
+        return MCB_Whitelist_Support::decode_custom_answers($raw);
+    }
+
     private function styles() {
         return '<style>
             .mc-app-wrap,.mc-app-wrap *{box-sizing:border-box}
@@ -1160,6 +1251,7 @@ class MC_Bewerbungen_Safe_Plugin {
         $email_required = $settings['email_required'] === '1';
         $real_name_required = $settings['real_name_required'] === '1';
         $reason_min_length = $this->get_reason_min_length($settings);
+        $custom_questions = $this->custom_questions($settings);
 
         $current_url = (is_ssl() ? 'https://' : 'http://') . $_SERVER['HTTP_HOST'] . $_SERVER['REQUEST_URI'];
         $return_url = esc_url_raw($this->clean_page_url($current_url));
@@ -1255,6 +1347,13 @@ class MC_Bewerbungen_Safe_Plugin {
                         <textarea id="mc_reason" name="reason" minlength="<?php echo esc_attr($reason_min_length); ?>" required></textarea>
                         <div class="mc-app-help">Mindestens <?php echo esc_html($reason_min_length); ?> Zeichen.</div>
                     </div>
+
+                    <?php foreach ($custom_questions as $q_index => $q_label) : ?>
+                    <div class="mc-app-field">
+                        <label for="mc_custom_answer_<?php echo (int) $q_index; ?>"><?php echo esc_html($q_label); ?></label>
+                        <textarea id="mc_custom_answer_<?php echo (int) $q_index; ?>" name="custom_answer_<?php echo (int) $q_index; ?>"></textarea>
+                    </div>
+                    <?php endforeach; ?>
 
                     <div class="mc-app-field">
                         <label class="mc-app-checkbox">
@@ -1403,6 +1502,7 @@ class MC_Bewerbungen_Safe_Plugin {
             '{age}' => isset($application_data['age']) ? $application_data['age'] : '',
             '{email}' => isset($application_data['email']) && $application_data['email'] !== '' ? $application_data['email'] : '-',
             '{reason}' => isset($application_data['reason']) ? $application_data['reason'] : '',
+            '{custom_answers}' => isset($application_data['custom_answers']) ? $this->format_custom_answers($application_data['custom_answers']) : '',
         );
 
         $subject = strtr($settings['admin_notify_subject'], $replacements);
@@ -1434,6 +1534,7 @@ class MC_Bewerbungen_Safe_Plugin {
             '{age}' => isset($application_data['age']) ? $application_data['age'] : '',
             '{email}' => isset($application_data['email']) && $application_data['email'] !== '' ? $application_data['email'] : '-',
             '{reason}' => isset($application_data['reason']) ? $application_data['reason'] : '',
+            '{custom_answers}' => isset($application_data['custom_answers']) ? $this->format_custom_answers($application_data['custom_answers']) : '',
         );
 
         $content = strtr($settings['discord_message'], $replacements);
@@ -1485,6 +1586,14 @@ class MC_Bewerbungen_Safe_Plugin {
         $discord_name = mb_substr($discord_name, 0, 100);
         $reason = isset($_POST['reason']) ? trim(sanitize_textarea_field(wp_unslash($_POST['reason']))) : '';
         $rules_accepted = isset($_POST['rules_accepted']) ? 1 : 0;
+
+        $custom_questions = $this->custom_questions($settings);
+        $custom_answers = array();
+        foreach ($custom_questions as $q_index => $q_label) {
+            $field = 'custom_answer_' . $q_index;
+            $answer = isset($_POST[$field]) ? trim(sanitize_textarea_field(wp_unslash($_POST[$field]))) : '';
+            $custom_answers[] = array('question' => $q_label, 'answer' => $answer);
+        }
 
         if ($real_name_required) {
             if ($real_name === '' || mb_strlen($real_name) < 2) {
@@ -1561,10 +1670,11 @@ class MC_Bewerbungen_Safe_Plugin {
                 'email' => $email,
                 'reason' => $reason,
                 'rules_accepted' => $rules_accepted,
+                'custom_answers' => wp_json_encode($custom_answers),
                 'status' => 'pending',
                 'created_at' => current_time('mysql'),
             ),
-            array('%s', '%s', '%s', '%s', '%s', '%s', '%s', '%d', '%s', '%s')
+            array('%s', '%s', '%s', '%s', '%s', '%s', '%s', '%d', '%s', '%s', '%s')
         );
 
         if (!$saved) {
@@ -1580,6 +1690,7 @@ class MC_Bewerbungen_Safe_Plugin {
             'age' => (string) $age_int,
             'email' => $email,
             'reason' => $reason,
+            'custom_answers' => $custom_answers,
         );
 
         $this->send_new_application_notification($notification_data);
@@ -2154,6 +2265,19 @@ class MC_Bewerbungen_Safe_Plugin {
                     </tr>
                 </table>
 
+                <h2>Eigene Fragen</h2>
+                <p class="description">Bis zu 5 zusätzliche Fragen für das Bewerbungsformular. Ein leeres Feld wird im Formular nicht angezeigt.</p>
+                <table class="form-table">
+                    <?php for ($i = 1; $i <= 5; $i++) : ?>
+                    <tr>
+                        <th><label for="custom_question_<?php echo $i; ?>">Frage <?php echo $i; ?></label></th>
+                        <td>
+                            <input class="large-text" type="text" id="custom_question_<?php echo $i; ?>" name="custom_question_<?php echo $i; ?>" value="<?php echo esc_attr($settings['custom_question_' . $i]); ?>" placeholder="Leer lassen, um diese Frage auszublenden">
+                        </td>
+                    </tr>
+                    <?php endfor; ?>
+                </table>
+
                 <h2>Benachrichtigung bei neuer Bewerbung</h2>
                 <table class="form-table">
                     <tr>
@@ -2181,7 +2305,7 @@ class MC_Bewerbungen_Safe_Plugin {
                         <th><label for="admin_notify_message">Nachricht</label></th>
                         <td>
                             <textarea class="large-text" rows="8" id="admin_notify_message" name="admin_notify_message"><?php echo esc_textarea($settings['admin_notify_message']); ?></textarea>
-                            <p class="description">Platzhalter: {real_name}, {minecraft_name}, {discord_name}, {edition}, {age}, {email}, {reason}</p>
+                            <p class="description">Platzhalter: {real_name}, {minecraft_name}, {discord_name}, {edition}, {age}, {email}, {reason}, {custom_answers}</p>
                         </td>
                     </tr>
                 </table>
@@ -2208,7 +2332,7 @@ class MC_Bewerbungen_Safe_Plugin {
                         <th><label for="discord_message">Discord-Nachricht</label></th>
                         <td>
                             <textarea class="large-text" rows="8" id="discord_message" name="discord_message"><?php echo esc_textarea($settings['discord_message']); ?></textarea>
-                            <p class="description">Platzhalter: {real_name}, {minecraft_name}, {discord_name}, {edition}, {age}, {email}, {reason}</p>
+                            <p class="description">Platzhalter: {real_name}, {minecraft_name}, {discord_name}, {edition}, {age}, {email}, {reason}, {custom_answers}</p>
                         </td>
                     </tr>
                 </table>
@@ -2517,6 +2641,11 @@ class MC_Bewerbungen_Safe_Plugin {
             $reason_min_length = 1;
         }
 
+        $custom_questions = array();
+        for ($i = 1; $i <= 5; $i++) {
+            $custom_questions['custom_question_' . $i] = isset($_POST['custom_question_' . $i]) ? trim(sanitize_text_field(wp_unslash($_POST['custom_question_' . $i]))) : '';
+        }
+
         $settings = array(
             'real_name_required' => isset($_POST['real_name_required']) ? '1' : '0',
             'email_field_enabled' => isset($_POST['email_field_enabled']) ? '1' : '0',
@@ -2546,6 +2675,8 @@ class MC_Bewerbungen_Safe_Plugin {
             'webhook_warning_text' => isset($_POST['webhook_warning_text']) ? trim(sanitize_text_field(wp_unslash($_POST['webhook_warning_text']))) : '',
             'webhook_hide_message' => isset($_POST['webhook_hide_message']) ? '1' : '0',
         );
+
+        $settings = array_merge($settings, $custom_questions);
 
         update_option($this->option_name, $settings);
 
@@ -3267,6 +3398,9 @@ final class MCB_Frontend_Portal {
         if (!in_array('note_updated_at', $existing, true)) {
             $wpdb->query("ALTER TABLE {$this->applications_table} ADD COLUMN note_updated_at datetime DEFAULT NULL");
         }
+        if (!in_array('custom_answers', $existing, true)) {
+            $wpdb->query("ALTER TABLE {$this->applications_table} ADD COLUMN custom_answers longtext DEFAULT ''");
+        }
     }
 
     /**
@@ -3563,9 +3697,13 @@ final class MCB_Frontend_Portal {
         if ($view) {
             $app = $wpdb->get_row($wpdb->prepare("SELECT * FROM {$this->applications_table} WHERE id=%d",$view));
             if (!$app) { echo '<div class="mcb-card">Bewerbung nicht gefunden.</div></div>'; return ob_get_clean(); }
+            $custom_answers_html = '';
+            foreach (MCB_Whitelist_Support::decode_custom_answers(isset($app->custom_answers) ? $app->custom_answers : '') as $entry) {
+                $custom_answers_html .= '<h3>' . esc_html($entry['question']) . '</h3><div class="mcb-reason">' . nl2br(esc_html($entry['answer'] !== '' ? $entry['answer'] : '–')) . '</div>';
+            }
             echo '<div class="mcb-detail"><div><div class="mcb-card"><a href="'.esc_url($this->portal_url()).'">← Zurück</a><div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;"><h2 id="mcb-name-display" style="text-transform:none;margin:14px 0 0;">'.esc_html($app->minecraft_name).'</h2><button type="button" class="mcb-btn secondary" style="padding:4px 10px;font-size:13px;" onclick="document.getElementById(\'mcb-name-display\').style.display=\'none\';this.style.display=\'none\';document.getElementById(\'mcb-name-edit-form\').style.display=\'flex\';document.getElementById(\'mcb-name-edit-input\').focus();">✏️ Namen korrigieren</button></div><form id="mcb-name-edit-form" method="post" style="display:none;gap:8px;align-items:center;margin:8px 0 4px;">';
             wp_nonce_field('mcb_edit_name_'.$app->id,'mcb_nonce');
-            echo '<input type="hidden" name="mcb_action" value="edit_name"><input type="hidden" name="application_id" value="'.esc_attr($app->id).'"><input id="mcb-name-edit-input" type="text" name="minecraft_name" value="'.esc_attr($app->minecraft_name).'" style="width:auto;" required><button class="mcb-btn">Speichern</button></form><p><span class="mcb-badge">'.esc_html($this->esc_status($app->status)).'</span></p><div class="mcb-box"><p><strong>Echter Name:</strong> '.esc_html($app->real_name ?: '–').'</p><p><strong>Discord:</strong> '.esc_html($app->discord_name ?: '–').'</p><p><strong>Edition:</strong> '.esc_html($app->edition === 'bedrock'?'Bedrock':'Java').'</p><p><strong>Alter:</strong> '.esc_html($app->age).'</p><p><strong>E-Mail:</strong> '.esc_html($app->email ?: '–').'</p><p><strong>Datum:</strong> '.esc_html($app->created_at).'</p>'.(!empty($app->decided_by) ? '<p><strong>Entschieden von:</strong> '.esc_html($app->decided_by).' am '.esc_html($app->decided_at).'</p>' : '').'</div><h3>Begründung</h3><div class="mcb-reason">'.nl2br(esc_html($app->reason)).'</div></div><div class="mcb-card"><h3>Interne Notiz</h3>'.(!empty($app->note_author) ? '<p class="mcb-muted">Zuletzt bearbeitet von <strong>'.esc_html($app->note_author).'</strong>'.(!empty($app->note_updated_at) ? ' am '.esc_html($app->note_updated_at) : '').'.</p>' : '').'<form method="post">'; wp_nonce_field('mcb_note_'.$app->id,'mcb_nonce'); echo '<input type="hidden" name="mcb_action" value="note"><input type="hidden" name="application_id" value="'.esc_attr($app->id).'"><div class="mcb-field"><textarea name="admin_note" rows="7">'.esc_textarea($app->admin_note).'</textarea></div><button class="mcb-btn">Notiz speichern</button></form></div></div><aside><div class="mcb-card"><h3>Aktionen</h3><div class="mcb-actions">';
+            echo '<input type="hidden" name="mcb_action" value="edit_name"><input type="hidden" name="application_id" value="'.esc_attr($app->id).'"><input id="mcb-name-edit-input" type="text" name="minecraft_name" value="'.esc_attr($app->minecraft_name).'" style="width:auto;" required><button class="mcb-btn">Speichern</button></form><p><span class="mcb-badge">'.esc_html($this->esc_status($app->status)).'</span></p><div class="mcb-box"><p><strong>Echter Name:</strong> '.esc_html($app->real_name ?: '–').'</p><p><strong>Discord:</strong> '.esc_html($app->discord_name ?: '–').'</p><p><strong>Edition:</strong> '.esc_html($app->edition === 'bedrock'?'Bedrock':'Java').'</p><p><strong>Alter:</strong> '.esc_html($app->age).'</p><p><strong>E-Mail:</strong> '.esc_html($app->email ?: '–').'</p><p><strong>Datum:</strong> '.esc_html($app->created_at).'</p>'.(!empty($app->decided_by) ? '<p><strong>Entschieden von:</strong> '.esc_html($app->decided_by).' am '.esc_html($app->decided_at).'</p>' : '').'</div><h3>Begründung</h3><div class="mcb-reason">'.nl2br(esc_html($app->reason)).'</div>'.$custom_answers_html.'</div><div class="mcb-card"><h3>Interne Notiz</h3>'.(!empty($app->note_author) ? '<p class="mcb-muted">Zuletzt bearbeitet von <strong>'.esc_html($app->note_author).'</strong>'.(!empty($app->note_updated_at) ? ' am '.esc_html($app->note_updated_at) : '').'.</p>' : '').'<form method="post">'; wp_nonce_field('mcb_note_'.$app->id,'mcb_nonce'); echo '<input type="hidden" name="mcb_action" value="note"><input type="hidden" name="application_id" value="'.esc_attr($app->id).'"><div class="mcb-field"><textarea name="admin_note" rows="7">'.esc_textarea($app->admin_note).'</textarea></div><button class="mcb-btn">Notiz speichern</button></form></div></div><aside><div class="mcb-card"><h3>Aktionen</h3><div class="mcb-actions">';
             if ($app->status === 'pending') {
                 $this->action_form('accept',$app->id,'Annehmen + E-Mail','mcb-btn');
                 echo '<form method="post" style="width:100%;margin-top:8px;">'; wp_nonce_field('mcb_reject_'.$app->id,'mcb_nonce'); echo '<input type="hidden" name="mcb_action" value="reject"><input type="hidden" name="application_id" value="'.esc_attr($app->id).'"><div class="mcb-field"><label>Ablehnungsgrund (Pflichtfeld, wird als interne Notiz gespeichert)</label><textarea name="reject_note" rows="3" required placeholder="Warum wird abgelehnt?"></textarea></div><button class="mcb-btn secondary">Ablehnen + E-Mail</button></form>';
