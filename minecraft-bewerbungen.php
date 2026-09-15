@@ -2,7 +2,7 @@
 /*
 Plugin Name: Minecraft Bewerbungen
 Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
-Version: 3.15.0
+Version: 3.16.0
 Author: Serverteam
 Requires at least: 5.8
 Requires PHP: 7.2
@@ -1044,6 +1044,29 @@ class MC_Bewerbungen_Safe_Plugin {
         return preg_match('/^[a-zA-Z0-9_]{3,16}$/', $name) === 1;
     }
 
+    /**
+     * Berechnet das Alter (in vollen Jahren) aus einem Geburtsdatum im Format
+     * YYYY-MM-DD. Gibt null zurück, wenn das Datum ungültig, leer oder in der
+     * Zukunft liegt.
+     */
+    private function calculate_age_from_birthdate($date_str) {
+        if ($date_str === '' || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $date_str)) {
+            return null;
+        }
+
+        $birth = DateTime::createFromFormat('Y-m-d', $date_str);
+        if (!$birth || $birth->format('Y-m-d') !== $date_str) {
+            return null;
+        }
+
+        $today = new DateTime('today');
+        if ($birth > $today) {
+            return null;
+        }
+
+        return (int) $birth->diff($today)->y;
+    }
+
     private function clean_page_url($url) {
         return remove_query_arg(array('mc_success', 'mc_error'), $url);
     }
@@ -1059,7 +1082,8 @@ class MC_Bewerbungen_Safe_Plugin {
             'real_name' => 'Bitte gib deinen echten Namen an.',
             'name' => 'Der Minecraft-Name ist ungültig.',
             'edition' => 'Bitte wähle Java oder Bedrock aus.',
-            'age' => 'Bitte gib ein gültiges Alter an.',
+            'age' => 'Bitte gib ein gültiges Geburtsdatum an.',
+            'age_min' => 'Du musst mindestens 16 Jahre alt sein, um dich zu bewerben.',
             'email' => 'Die E-Mail-Adresse ist ungültig. Lasse das Feld leer oder gib eine gültige Adresse ein.',
             'email_required' => 'Bitte gib eine gültige E-Mail-Adresse an.',
             'reason' => sprintf('Bitte schreibe mindestens %d Zeichen als Begründung.', $reason_min_length),
@@ -1165,8 +1189,9 @@ class MC_Bewerbungen_Safe_Plugin {
                 </div>
 
                 <div class="mc-app-field">
-                    <label for="mc_age">Alter *</label>
-                    <input id="mc_age" name="age" type="number" min="1" max="120" required>
+                    <label for="mc_birthdate">Geburtsdatum *</label>
+                    <input id="mc_birthdate" name="birthdate" type="date" max="<?php echo esc_attr(date('Y-m-d')); ?>" required>
+                    <div class="mc-app-help">Du musst mindestens 16 Jahre alt sein, um dich zu bewerben.</div>
                 </div>
 
                 <?php if ($email_field_enabled) : ?>
@@ -1302,7 +1327,7 @@ class MC_Bewerbungen_Safe_Plugin {
         $real_name = isset($_POST['real_name']) ? trim(sanitize_text_field(wp_unslash($_POST['real_name']))) : '';
         $minecraft_name = isset($_POST['minecraft_name']) ? trim(sanitize_text_field(wp_unslash($_POST['minecraft_name']))) : '';
         $edition = isset($_POST['edition']) ? strtolower(trim(sanitize_text_field(wp_unslash($_POST['edition'])))) : '';
-        $age = isset($_POST['age']) ? trim(sanitize_text_field(wp_unslash($_POST['age']))) : '';
+        $birthdate = isset($_POST['birthdate']) ? trim(sanitize_text_field(wp_unslash($_POST['birthdate']))) : '';
         $email = ($email_field_enabled && isset($_POST['email'])) ? sanitize_email(wp_unslash($_POST['email'])) : '';
         $discord_name = isset($_POST['discord_name']) ? trim(sanitize_text_field(wp_unslash($_POST['discord_name']))) : '';
         $discord_name = mb_substr($discord_name, 0, 100);
@@ -1329,9 +1354,13 @@ class MC_Bewerbungen_Safe_Plugin {
             exit;
         }
 
-        $age_int = intval($age);
-        if ($age === '' || !is_numeric($age) || $age_int < 1 || $age_int > 120) {
+        $age_int = $this->calculate_age_from_birthdate($birthdate);
+        if ($age_int === null || $age_int > 120) {
             wp_safe_redirect(add_query_arg('mc_error', 'age', $return_url));
+            exit;
+        }
+        if ($age_int < 16) {
+            wp_safe_redirect(add_query_arg('mc_error', 'age_min', $return_url));
             exit;
         }
 
