@@ -2,7 +2,7 @@
 /*
 Plugin Name: Minecraft Bewerbungen
 Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
-Version: 3.16.0
+Version: 3.17.0
 Author: Serverteam
 Requires at least: 5.8
 Requires PHP: 7.2
@@ -1126,6 +1126,9 @@ class MC_Bewerbungen_Safe_Plugin {
             .mc-app-help{font-size:13px;color:color-mix(in srgb, var(--nbo-text) 70%, transparent);margin-top:6px}
             .mc-app-checkbox{display:flex!important;align-items:center;gap:9px;color:var(--nbo-text)}
             .mc-app-checkbox input{width:18px;height:18px;min-width:18px;accent-color:var(--nbo-primary)}
+            .mc-app-name-row{display:flex;align-items:center;gap:12px}
+            .mc-app-name-row input{flex:1}
+            .mc-app-skin-preview{width:46px;height:46px;border-radius:10px;border:1px solid color-mix(in srgb, var(--nbo-primary) 60%, transparent);background:var(--nbo-bg);image-rendering:pixelated;flex-shrink:0}
             .mc-app-button{display:inline-block;border:0;border-radius:12px;padding:13px 24px;font-size:16px;font-weight:900;cursor:pointer;background:linear-gradient(180deg,var(--nbo-primary),color-mix(in srgb, var(--nbo-primary) 70%, black));color:var(--nbo-bg)!important;text-transform:uppercase;letter-spacing:.4px;box-shadow:0 8px 18px rgba(0,0,0,.28)}
             .mc-app-button:hover{background:linear-gradient(180deg,color-mix(in srgb, var(--nbo-primary) 85%, white),var(--nbo-primary))}
             .mc-app-notice{max-width:820px;margin:18px auto;padding:15px 17px;border-radius:12px;font-weight:800}
@@ -1175,8 +1178,11 @@ class MC_Bewerbungen_Safe_Plugin {
 
                 <div class="mc-app-field">
                     <label for="mc_minecraft_name">Minecraft-Name *</label>
-                    <input id="mc_minecraft_name" name="minecraft_name" type="text" required>
-                    
+                    <div class="mc-app-name-row">
+                        <input id="mc_minecraft_name" name="minecraft_name" type="text" required autocomplete="off">
+                        <img id="mc_skin_preview" class="mc-app-skin-preview" src="" alt="" hidden>
+                    </div>
+                    <div class="mc-app-help">Skin-Vorschau funktioniert nur für Java-Namen.</div>
                 </div>
 
                 <div class="mc-app-field">
@@ -1226,6 +1232,34 @@ class MC_Bewerbungen_Safe_Plugin {
                 <button class="mc-app-button" type="submit">Bewerbung absenden</button>
             </form>
         </div>
+        <script>
+        (function(){
+            var nameInput = document.getElementById('mc_minecraft_name');
+            var preview = document.getElementById('mc_skin_preview');
+            if (!nameInput || !preview) { return; }
+
+            var timer = null;
+
+            function updatePreview() {
+                var name = nameInput.value.trim();
+                if (name.length < 3) {
+                    preview.hidden = true;
+                    preview.src = '';
+                    return;
+                }
+                preview.src = 'https://minotar.net/helm/' + encodeURIComponent(name) + '/64.png';
+                preview.alt = 'Skin-Vorschau von ' + name;
+                preview.hidden = false;
+            }
+
+            nameInput.addEventListener('input', function(){
+                clearTimeout(timer);
+                timer = setTimeout(updatePreview, 400);
+            });
+
+            updatePreview();
+        })();
+        </script>
         <?php
 
         echo '</div>';
