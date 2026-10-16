@@ -2,7 +2,7 @@
 /*
 Plugin Name: Minecraft Bewerbungen
 Description: Sicheres Bewerbungssystem für Minecraft Java/Bedrock mit Admin-Annahme/Ablehnung, E-Mail-Benachrichtigungen und Whitelist-Webhook (inkl. Whitelist-Entfernen), E-Mail-Feld ein-/ausblendbar und optional/pflicht, optionaler Discord-Name, interne Admin-Notizen, Duplikatsschutz bei offenen Bewerbungen, Backend-Suche, mobil-freundliche Detailseite pro Bewerbung, farbcodierte Webhook-Status-Anzeige. Enthält zusätzlich ein eigenständiges, vom WordPress-Login getrenntes Frontend-Portal mit eigenen Konten/Rollen (Administrator/Moderator) zur Bewerbungsverwaltung direkt auf der Website.
-Version: 3.23.0
+Version: 3.24.0
 Author: Serverteam
 Requires at least: 5.8
 Requires PHP: 7.2
@@ -131,6 +131,7 @@ final class MCB_Whitelist_Support {
             'email_field_enabled' => '1',
             'email_required' => '0',
             'real_name_required' => '1',
+            'age_input_mode' => 'birthdate',
             'prevent_duplicate_pending' => '1',
             'admin_notify_enabled' => '0',
             'admin_notify_email' => '',
@@ -1126,7 +1127,7 @@ class MC_Bewerbungen_Safe_Plugin {
             'real_name' => 'Bitte gib deinen echten Namen an.',
             'name' => 'Der Minecraft-Name ist ungültig.',
             'edition' => 'Bitte wähle Java oder Bedrock aus.',
-            'age' => 'Bitte gib ein gültiges Geburtsdatum an.',
+            'age' => $settings['age_input_mode'] === 'age' ? 'Bitte gib ein gültiges Alter an.' : 'Bitte gib ein gültiges Geburtsdatum an.',
             'age_min' => 'Du musst mindestens 16 Jahre alt sein, um dich zu bewerben.',
             'email' => 'Die E-Mail-Adresse ist ungültig. Lasse das Feld leer oder gib eine gültige Adresse ein.',
             'email_required' => 'Bitte gib eine gültige E-Mail-Adresse an.',
@@ -1276,11 +1277,19 @@ class MC_Bewerbungen_Safe_Plugin {
                         <input id="mc_real_name" name="real_name" type="text" <?php echo $real_name_required ? 'required' : ''; ?>>
                     </div>
 
+                    <?php if ($settings['age_input_mode'] === 'age') : ?>
+                    <div class="mc-app-field">
+                        <label for="mc_age">Alter *</label>
+                        <input id="mc_age" name="age" type="number" min="1" max="120" required>
+                        <div class="mc-app-help">Du musst mindestens 16 Jahre alt sein, um dich zu bewerben.</div>
+                    </div>
+                    <?php else : ?>
                     <div class="mc-app-field">
                         <label for="mc_birthdate">Geburtsdatum *</label>
                         <input id="mc_birthdate" name="birthdate" type="date" max="<?php echo esc_attr(date('Y-m-d')); ?>" required>
                         <div class="mc-app-help">Du musst mindestens 16 Jahre alt sein, um dich zu bewerben.</div>
                     </div>
+                    <?php endif; ?>
 
                     <?php if ($email_field_enabled) : ?>
                     <div class="mc-app-field">
@@ -1594,7 +1603,12 @@ class MC_Bewerbungen_Safe_Plugin {
             exit;
         }
 
-        $age_int = $this->calculate_age_from_birthdate($birthdate);
+        if ($settings['age_input_mode'] === 'age') {
+            $age_raw = isset($_POST['age']) ? trim(sanitize_text_field(wp_unslash($_POST['age']))) : '';
+            $age_int = ($age_raw !== '' && is_numeric($age_raw)) ? intval($age_raw) : null;
+        } else {
+            $age_int = $this->calculate_age_from_birthdate($birthdate);
+        }
         if ($age_int === null || $age_int > 120) {
             wp_safe_redirect(add_query_arg('mc_error', 'age', $return_url));
             exit;
@@ -2206,6 +2220,19 @@ class MC_Bewerbungen_Safe_Plugin {
                         </td>
                     </tr>
                     <tr>
+                        <th><label for="age_input_mode">Alter abfragen als</label></th>
+                        <td>
+                            <label style="display:block;margin-bottom:4px;">
+                                <input type="radio" id="age_input_mode" name="age_input_mode" value="birthdate" <?php checked($settings['age_input_mode'], 'birthdate'); ?>>
+                                Geburtsdatum (Alter wird automatisch berechnet und auf mind. 16 Jahre geprüft)
+                            </label>
+                            <label style="display:block;">
+                                <input type="radio" name="age_input_mode" value="age" <?php checked($settings['age_input_mode'], 'age'); ?>>
+                                Alter als Zahl (ebenfalls auf mind. 16 Jahre geprüft)
+                            </label>
+                        </td>
+                    </tr>
+                    <tr>
                         <th><label for="email_field_enabled">E-Mail-Feld anzeigen</label></th>
                         <td>
                             <label>
@@ -2619,6 +2646,7 @@ class MC_Bewerbungen_Safe_Plugin {
 
         $settings = array(
             'real_name_required' => isset($_POST['real_name_required']) ? '1' : '0',
+            'age_input_mode' => (isset($_POST['age_input_mode']) && $_POST['age_input_mode'] === 'age') ? 'age' : 'birthdate',
             'email_field_enabled' => isset($_POST['email_field_enabled']) ? '1' : '0',
             'email_required' => isset($_POST['email_required']) ? '1' : '0',
             'prevent_duplicate_pending' => isset($_POST['prevent_duplicate_pending']) ? '1' : '0',
